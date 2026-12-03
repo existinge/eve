@@ -126,6 +126,9 @@ namespace Eve.Ui
         readonly Dictionary<string, HashSet<string>> _selectedSubItems = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
         EngineReport _lastReport;
+        UpdateCheckResult _updateResult;
+        bool _updateDismissed = false;
+        bool _updateCheckedOnce = false;
         bool _poppedOut = false;
         bool _busy = false;
         bool _lightTheme = false;
@@ -354,6 +357,32 @@ namespace Eve.Ui
             UpdateLayout();
             if (!_poppedOut) PositionAboveTray();
             ScanAsync();
+            if (!_updateCheckedOnce)
+            {
+                _updateCheckedOnce = true;
+                CheckUpdatesAsync(false);
+            }
+        }
+
+        public void CheckUpdatesAsync(bool showUpToDateStatus)
+        {
+            Task.Run(() => EveUpdater.CheckForUpdates()).ContinueWith(t =>
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (t.Exception != null || t.Result == null) return;
+                    _updateResult = t.Result;
+                    if (_updateResult.UpdateAvailable)
+                    {
+                        _updateDismissed = false;
+                        if (_lastReport != null) RenderReport(_lastReport);
+                    }
+                    else if (showUpToDateStatus)
+                    {
+                        _subtext.Text = _updateResult.StatusMessage;
+                    }
+                }));
+            });
         }
 
         void EmitTrayState(TrayVisualState st)
@@ -559,6 +588,45 @@ namespace Eve.Ui
             _footerMeta.Text = string.Format("{0}\n{1:0.0} MB memory usage", opText, ramMb);
 
             _stageStack.Children.Clear();
+
+            // Subtle, dismissible update pill when a newer GitHub Release is available
+            if (_updateResult != null && _updateResult.UpdateAvailable && !_updateDismissed)
+            {
+                var updBar = new Border
+                {
+                    Background = BrSubtleTint,
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(10, 7, 10, 7),
+                    Margin = new Thickness(0, 0, 0, 8)
+                };
+                var ud = new DockPanel();
+                var dismissBtn = MakeLinkBtn("\uE711", () => { _updateDismissed = true; RenderReport(_lastReport); });
+                dismissBtn.FontFamily = FluentIcons;
+                dismissBtn.FontSize = 9;
+                dismissBtn.Margin = new Thickness(8, 0, 0, 0);
+                DockPanel.SetDock(dismissBtn, Dock.Right);
+                ud.Children.Add(dismissBtn);
+
+                string relUrl = _updateResult.ReleaseUrl;
+                var openRelBtn = MakeLinkBtn("View release", () =>
+                {
+                    try { Process.Start(new ProcessStartInfo(relUrl) { UseShellExecute = true }); } catch { }
+                });
+                openRelBtn.Foreground = BrOptional;
+                DockPanel.SetDock(openRelBtn, Dock.Right);
+                ud.Children.Add(openRelBtn);
+
+                ud.Children.Add(new TextBlock
+                {
+                    Text = "Update available: " + _updateResult.LatestTag,
+                    FontSize = 11,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = BrText,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                updBar.Child = ud;
+                _stageStack.Children.Add(updBar);
+            }
 
             // Post-apply prompt: allow ignoring remaining non-critical recommendations collectively (zero dialogs/UAC)
             if (_justAppliedFixes && (r.AutoFixCount + r.OptionalFixCount) > 0)
@@ -1212,6 +1280,7 @@ namespace Eve.Ui
 
             var menu = new Forms.ContextMenuStrip();
             menu.Items.Add("Open EVE", null, (s, ev) => _win.ShowAndRefresh());
+            menu.Items.Add("Check for updates", null, (s, ev) => { _win.Show(); _win.Activate(); _win.CheckUpdatesAsync(true); });
             var startupItem = new Forms.ToolStripMenuItem("Start with Windows") { Checked = IsStartupEnabled() };
             startupItem.Click += (s, ev) => { SetStartup(!startupItem.Checked); startupItem.Checked = IsStartupEnabled(); };
             menu.Items.Add(startupItem);

@@ -155,6 +155,15 @@ namespace Eve.Cli
                     Console.WriteLine("  Observations: " + bundle.Observations.Count + " · Proposed investigations: " + bundle.ProposedInvestigations.Count + " · Intended fixes: " + bundle.IntendedInterventions.Count);
                     return 0;
                 }
+                case "update":
+                case "check-update":
+                {
+                    var upd = EveUpdater.CheckForUpdates();
+                    if (jsonOut) { Console.WriteLine(js.Serialize(upd)); return 0; }
+                    Console.WriteLine(upd.StatusMessage);
+                    if (upd.UpdateAvailable) Console.WriteLine("  Release: " + upd.ReleaseUrl);
+                    return 0;
+                }
                 case "ledger":
                 {
                     Console.WriteLine("EVE CAPABILITY MATURITY LEDGER (R=Researched I=Impl U=Unit S=Sim W=WinInteg P=Physical V=PerfValidated)\n");

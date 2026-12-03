@@ -248,6 +248,12 @@ namespace Eve.Tests
             double retainedDeltaMB = (memAfter - memBefore) / (1024.0 * 1024.0);
             assert(retainedDeltaMB < 5.0,
                 string.Format("C16 [Efficiency / Leak Check]: 20 consecutive scans retained {0:0.00} MB managed delta (<5 MB)", retainedDeltaMB), "");
+
+            // Challenge 17: Updater SemVer Comparison Logic
+            bool newerDetected = EveUpdater.IsNewerVersion("3.2.0", "v3.3.0-alpha") && EveUpdater.IsNewerVersion("3.2.0", "v4.0.0");
+            bool sameOrOlderIgnored = !EveUpdater.IsNewerVersion("3.2.0", "v3.2.0-alpha") && !EveUpdater.IsNewerVersion("3.2.0", "v3.1.9") && !EveUpdater.IsNewerVersion("3.2.0", "invalid-tag");
+            assert(newerDetected && sameOrOlderIgnored,
+                "C17 [Updater SemVer]: detects v3.3.0-alpha > 3.2.0, ignores same/older/invalid tags", "");
         }
 
         static void PrintTrace(string id, EngineReport rep, InvestigationResult inv, ExecutionManifest mf, ElevatedExecutionResult exec)
