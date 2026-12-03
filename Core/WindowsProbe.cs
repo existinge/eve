@@ -420,7 +420,10 @@ namespace Eve.Core
             // OBS Studio configuration inspection (read-only, never reads stream keys or personal paths)
             InspectObsConfig(cap.ObsConfig);
 
-            cap.MachineFingerprint = string.Format("{0}|{1}|{2}GB", cap.Cpu.Name, cap.PrimaryGpu != null ? cap.PrimaryGpu.Name : "NoGPU", cap.TotalRamGB);
+            var pg = cap.PrimaryGpu;
+            cap.MachineFingerprint = string.Format("{0}|{1}|{2}|{3:0}GB|b{4}|{5}|{6}disp",
+                cap.Cpu.Name, pg != null ? pg.Name : "NoGPU", pg != null ? pg.DriverVersion : "",
+                cap.TotalRamGB, cap.Os.BuildNumber, cap.FormFactor, cap.Displays.Count);
             return cap;
         }
 
@@ -598,9 +601,10 @@ namespace Eve.Core
                 ValueName = valueName,
                 ExistedBefore = existed,
                 OriginalValueType = existed ? origKind.ToString() : "None",
-                OriginalValue = existed && orig != null ? orig.ToString() : "",
+                OriginalValue = existed ? RegValueCodec.Encode(orig, origKind) : "",
                 NewValueType = kind.ToString(),
-                NewValue = value != null ? value.ToString() : ""
+                NewValue = RegValueCodec.Encode(value, kind),
+                View = "Registry64"
             };
 
             if (!dryRun)
@@ -627,9 +631,10 @@ namespace Eve.Core
                 ValueName = valueName,
                 ExistedBefore = existed,
                 OriginalValueType = existed ? origKind.ToString() : "None",
-                OriginalValue = existed && orig != null ? orig.ToString() : "",
+                OriginalValue = existed ? RegValueCodec.Encode(orig, origKind) : "",
                 NewValueType = "Deleted",
-                NewValue = "<DELETED>"
+                NewValue = "<DELETED>",
+                View = "Registry64"
             };
             if (!dryRun && existed)
             {
@@ -643,29 +648,21 @@ namespace Eve.Core
             return rec;
         }
 
-        public bool RollbackRegistry(RegistryChangeRecord change)
+        public string GetActivePowerPlanGuid()
         {
             try
             {
-                var hive = change.Hive == "HKLM" ? RegistryHive.LocalMachine : RegistryHive.CurrentUser;
-                using (var b = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
-                using (var k = b.OpenSubKey(change.SubKey, true))
+                using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (var k = b.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes"))
                 {
-                    if (k == null) return false;
-                    if (!change.ExistedBefore)
-                    {
-                        k.DeleteValue(change.ValueName, false);
-                    }
-                    else
-                    {
-                        var kind = (RegistryValueKind)Enum.Parse(typeof(RegistryValueKind), change.OriginalValueType);
-                        object val = kind == RegistryValueKind.DWord ? (object)int.Parse(change.OriginalValue) : change.OriginalValue;
-                        k.SetValue(change.ValueName, val, kind);
-                    }
-                    return true;
+                    var val = k != null ? k.GetValue("ActivePowerScheme") as string : null;
+                    Guid parsed;
+                    if (!string.IsNullOrWhiteSpace(val) && Guid.TryParse(val.Trim('{', '}'), out parsed))
+                        return parsed.ToString("D");
                 }
             }
-            catch { return false; }
+            catch { }
+            return "";
         }
 
         public bool SetPowerPlan(string guid, bool dryRun, out string error)

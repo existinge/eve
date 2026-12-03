@@ -33,8 +33,15 @@ namespace Eve.Core
         bool TryReadRegistry(RegistryHive hive, string subKey, string valueName, out object value, out RegistryValueKind kind);
         RegistryChangeRecord WriteRegistry(RegistryHive hive, string subKey, string valueName, object value, RegistryValueKind kind, bool dryRun);
         RegistryChangeRecord DeleteRegistry(RegistryHive hive, string subKey, string valueName, bool dryRun);
-        bool RollbackRegistry(RegistryChangeRecord change);
         bool SetPowerPlan(string planGuid, bool dryRun, out string error);
+        string GetActivePowerPlanGuid();   // Empty when it cannot be determined
+    }
+
+    // Optional capability: rules whose success depends on which sub-items were requested (compound fixes)
+    // implement scoped verification so partial selections are verified against what was actually requested.
+    public interface IScopedVerification
+    {
+        OperationVerification VerifyScoped(SystemCapabilities before, SystemCapabilities after, RuleExecutionResult result);
     }
 
     public interface IOptimizationRule

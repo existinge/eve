@@ -57,6 +57,7 @@ namespace Eve.Core
                 Class = InterventionClass.Optional,
                 Risk = RiskLevel.Low,
                 Evidence = EvidenceQuality.Moderate,
+                ExecutionTier = 20,
                 DependsOnFacts = new[] { "sys.form_factor" }
             };
         }
@@ -107,7 +108,12 @@ namespace Eve.Core
 
         public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
         {
-            return VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            if (after == null) return VerificationOutcome.InsufficientEvidence;
+            string guid = (after.Os.ActivePowerPlanGuid ?? "").Trim('{', '}');
+            string name = after.Os.ActivePowerPlanName ?? "";
+            bool isBal = guid.Equals(BalancedGuid, StringComparison.OrdinalIgnoreCase) ||
+                         (string.IsNullOrEmpty(guid) && name.IndexOf("Balanced", StringComparison.OrdinalIgnoreCase) >= 0);
+            return isBal ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
         }
     }
 
@@ -603,7 +609,8 @@ namespace Eve.Core
                 Tradeoff = "None.",
                 Class = InterventionClass.Automatic,
                 Risk = RiskLevel.Low,
-                Evidence = EvidenceQuality.High
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 25
             };
         }
 
@@ -781,8 +788,8 @@ namespace Eve.Core
         }
     }
 
-    // STAGE 7: Application & Workload Refinement — DirectX Flip-Model
-    public class DirectXFlipModelRule : IOptimizationRule
+    // STAGE 7: Application & Workload Refinement — DirectX Flip-Model (Merges without clobbering existing preferences!)
+    public class DirectXFlipModelRule : IOptimizationRule, IScopedVerification
     {
         public RuleMetadata Meta { get; private set; }
         public DirectXFlipModelRule()
@@ -794,15 +801,49 @@ namespace Eve.Core
                 Domain = "Applications & Workloads",
                 OutcomeGroup = "Smoother gaming",
                 Title = "Optimize windowed game presentation",
-                Summary = "Enables DirectX Flip-Model presentation for discovered games so borderless mode achieves lower latency with zero visual tradeoff.",
-                WhyItMatters = "Bypasses legacy desktop composition overhead while preserving instant Alt-Tabbing.",
-                TechnicalDetail = "Sets GpuPreference=2;SwapEffectUpgradeEnable=1; in HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences.",
-                ExpectedBenefit = "Lower presentation latency and smoother frame pacing in windowed/borderless games.",
-                Tradeoff = "None; preserves existing application settings.",
+                VerifiedConditionTitle = "DirectX Flip-Model presentation is enabled",
+                Summary = "Enables Windows Flip-Model swap-effect upgrades for discovered games while preserving your existing per-app GPU and display preferences.",
+                WhyItMatters = "Bypasses legacy composition copies in windowed/borderless modes while leaving hybrid-GPU routing and custom flags intact.",
+                TechnicalDetail = "Parses semicolon-separated keys in HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences and merges SwapEffectUpgradeEnable=1 without removing existing keys.",
+                ExpectedBenefit = "Lower windowed/borderless presentation overhead when supported by the game.",
+                Tradeoff = "Requires restarting already-running games; merges non-destructively into existing UserGpuPreferences.",
                 Class = InterventionClass.Automatic,
+                Justification = JustificationTier.Applicable,
                 Risk = RiskLevel.Low,
-                Evidence = EvidenceQuality.High
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 35
             };
+        }
+
+        public static List<KeyValuePair<string, string>> ParsePrefs(string raw)
+        {
+            var list = new List<KeyValuePair<string, string>>();
+            foreach (string part in (raw ?? "").Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eq = part.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = part.Substring(0, eq).Trim();
+                string v = part.Substring(eq + 1).Trim();
+                if (string.IsNullOrEmpty(k)) continue;
+                int idx = list.FindIndex(kv => kv.Key.Equals(k, StringComparison.OrdinalIgnoreCase));
+                if (idx >= 0) list[idx] = new KeyValuePair<string, string>(list[idx].Key, v);
+                else list.Add(new KeyValuePair<string, string>(k, v));
+            }
+            return list;
+        }
+
+        public static bool HasSwapEffectUpgrade(string raw)
+        {
+            return ParsePrefs(raw).Any(kv => kv.Key.Equals("SwapEffectUpgradeEnable", StringComparison.OrdinalIgnoreCase) && kv.Value == "1");
+        }
+
+        public static string MergeSwapEffectUpgrade(string existingRaw)
+        {
+            var list = ParsePrefs(existingRaw);
+            int idx = list.FindIndex(kv => kv.Key.Equals("SwapEffectUpgradeEnable", StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0) list[idx] = new KeyValuePair<string, string>("SwapEffectUpgradeEnable", "1");
+            else list.Add(new KeyValuePair<string, string>("SwapEffectUpgradeEnable", "1"));
+            return string.Join(";", list.Select(kv => kv.Key + "=" + kv.Value)) + ";";
         }
 
         List<string> GetUnbound(SystemCapabilities cap)
@@ -811,8 +852,7 @@ namespace Eve.Core
             foreach (var exe in cap.DiscoveredGameExes)
             {
                 string val;
-                if (!cap.DirectXFlipPreferences.TryGetValue(exe, out val) ||
-                    val.IndexOf("SwapEffectUpgradeEnable=1", StringComparison.OrdinalIgnoreCase) < 0)
+                if (!cap.DirectXFlipPreferences.TryGetValue(exe, out val) || !HasSwapEffectUpgrade(val))
                     missing.Add(exe);
             }
             return missing;
@@ -826,7 +866,7 @@ namespace Eve.Core
                 reason = "No game binaries discovered.";
                 return false;
             }
-            reason = "Applicable to discovered DirectX games.";
+            reason = "Applicable to discovered DirectX games (preserves existing GPU/display preferences).";
             return true;
         }
 
@@ -835,7 +875,7 @@ namespace Eve.Core
             string reason;
             bool app = IsApplicable(model, out reason);
             var missing = GetUnbound(model.Capabilities);
-            int bound = model.Capabilities.DirectXFlipPreferences.Values.Count(v => v.IndexOf("SwapEffectUpgradeEnable=1", StringComparison.OrdinalIgnoreCase) >= 0);
+            int bound = model.Capabilities.DirectXFlipPreferences.Values.Count(HasSwapEffectUpgrade);
             bool opt = missing.Count == 0;
             return new RuleEvaluation
             {
@@ -845,7 +885,7 @@ namespace Eve.Core
                 AlreadyOptimal = opt,
                 ExcludedByUser = excludedByUser,
                 CurrentStateSummary = bound > 0 ? (bound + " games configured") : "Default presentation",
-                PlannedActionSummary = opt ? "No change needed" : ("Configure " + missing.Count + " discovered game(s)")
+                PlannedActionSummary = opt ? "No change needed" : ("Merge SwapEffectUpgradeEnable=1 for " + missing.Count + " game(s) without overwriting existing settings")
             };
         }
 
@@ -855,16 +895,35 @@ namespace Eve.Core
             var missing = GetUnbound(model.Capabilities);
             if (missing.Count == 0) { res.Success = true; res.Skipped = true; res.Message = "All discovered games configured."; return res; }
             foreach (var exe in missing)
-                res.Changes.Add(mutator.WriteRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", exe, "GpuPreference=2;SwapEffectUpgradeEnable=1;", RegistryValueKind.String, dryRun));
+            {
+                string existing = "";
+                model.Capabilities.DirectXFlipPreferences.TryGetValue(exe, out existing);
+                string merged = MergeSwapEffectUpgrade(existing);
+                res.Changes.Add(mutator.WriteRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", exe, merged, RegistryValueKind.String, dryRun));
+            }
             res.Success = true;
-            res.Message = dryRun ? ("[Dry-Run] Would configure Flip-Model for " + missing.Count + " game(s).") : ("Configured Flip-Model for " + missing.Count + " game(s).");
+            res.Message = dryRun
+                ? ("[Dry-Run] Would merge Flip-Model setting for " + missing.Count + " game(s).")
+                : ("Merged Flip-Model setting for " + missing.Count + " game(s) (existing preferences preserved).");
             res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
             return res;
         }
 
         public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
         {
-            return GetUnbound(after).Count == 0 ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.InsufficientEvidence;
+            return GetUnbound(after).Count == 0 ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
+        }
+
+        public OperationVerification VerifyScoped(SystemCapabilities before, SystemCapabilities after, RuleExecutionResult result)
+        {
+            if (after == null) return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Unverified, Detail = "No post-change capabilities available." };
+            foreach (var ch in result.Changes)
+            {
+                string val;
+                if (!after.DirectXFlipPreferences.TryGetValue(ch.ValueName, out val) || !HasSwapEffectUpgrade(val))
+                    return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Failed, Detail = "SwapEffectUpgradeEnable=1 not confirmed for " + System.IO.Path.GetFileName(ch.ValueName) };
+            }
+            return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Verified, Detail = "Merged DirectX Flip-Model setting verified." };
         }
     }
 
@@ -941,7 +1000,8 @@ namespace Eve.Core
         public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after) { return VerificationOutcome.ConfigVerifiedPerformanceUnmeasured; }
     }
 
-    // STAGE 2: Win11 22H2+ Timer Resolution & Desktop Power Throttling (Desktop-only compositional rule)
+    // STAGE 2: Win11 22H2+ Experimental Timer & Desktop Throttling
+    // Evidence-dependent: OS build + desktop AC power alone NEVER justify altering kernel timer policies without measured frame-time variance!
     public class Win11TimerAndThrottlingRule : IOptimizationRule
     {
         public RuleMetadata Meta { get; private set; }
@@ -953,19 +1013,29 @@ namespace Eve.Core
                 StageNumber = 2,
                 Domain = "Processor & Scheduling",
                 OutcomeGroup = "Smoother gaming",
-                Title = "Windows 11 timer resolution & desktop throttling",
-                Summary = "On plugged-in Windows 11 22H2+ desktops, prevents background timer resolution throttling that can increase frame-time variance.",
-                WhyItMatters = "Windows 11 22H2 changed per-process timer resolution propagation; desktops on AC power benefit from consistent timer behavior, while laptops should keep throttling active for battery life.",
-                TechnicalDetail = "Checks GlobalTimerResolutionRequests=1 and PowerThrottlingOff=1 (skipped automatically on laptops, battery, or Windows <22621).",
-                ExpectedBenefit = "More consistent frame pacing on AC-powered desktops.",
-                Tradeoff = "Slightly higher idle power on laptops (why EVE automatically skips laptops/battery).",
+                Title = "Windows 11 timer resolution & desktop throttling (experimental)",
+                VerifiedConditionTitle = "Windows 11 timer & throttling evaluated",
+                Summary = "Experimental desktop adjustment requiring measured frame-time variance evidence before changing global timer resolution requests.",
+                WhyItMatters = "Supported on plugged-in Win11 22H2+ desktops, but modifying OS timer policies without measured frame-time variance risks wasted idle wakeups for zero gain.",
+                TechnicalDetail = "Gated on valid workload capture showing frame-time variance (StdDev > 25% of mean or >=5 >33ms stalls). Reversible HKLM write + isolated restart.",
+                ExpectedBenefit = "Potential frame-pacing stability improvement when timer throttling is empirically implicated.",
+                Tradeoff = "Higher idle power/wakeups; requires restart and follow-up workload verification.",
                 Class = InterventionClass.Optional,
+                Justification = JustificationTier.Supported,
                 Risk = RiskLevel.Low,
-                Evidence = EvidenceQuality.Moderate,
+                Evidence = EvidenceQuality.HardwareDependent,
                 RequiresAdmin = true,
                 RequiresRestart = true,
+                RequiresIsolation = true,
+                ExecutionTier = 90,
                 DependsOnFacts = new[] { "sys.form_factor" }
             };
+        }
+
+        static bool HasMeasuredVarianceEvidence(SystemIntelligenceModel model)
+        {
+            return model != null && model.WorkloadSessions != null &&
+                   model.WorkloadSessions.Any(w => w.IsValidForComparison && (w.FrameTimeStdDevMs > w.AvgFrameTimeMs * 0.25 || w.StallCount33Ms >= 5));
         }
 
         public bool IsApplicable(SystemIntelligenceModel model, out string reason)
@@ -981,7 +1051,7 @@ namespace Eve.Core
                 reason = "Only applicable on Windows 11 22H2+ (build 22621+).";
                 return false;
             }
-            reason = "Plugged-in Windows 11 desktop.";
+            reason = "Supported on plugged-in Windows 11 22H2+ desktop.";
             return true;
         }
 
@@ -992,15 +1062,36 @@ namespace Eve.Core
             if (!app)
                 return new RuleEvaluation { Meta = Meta, IsApplicable = false, ApplicabilityReason = reason, AlreadyOptimal = true, CheckOutcome = CheckOutcome.Passed, CurrentStateSummary = "Preserved Windows default (" + reason + ")", PlannedActionSummary = "No change needed" };
 
-            bool opt = model.Capabilities.Os.GlobalTimerRes == true && model.Capabilities.Os.PowerThrottlingOff == true;
+            bool alreadyConfigured = model.Capabilities.Os.GlobalTimerRes == true && model.Capabilities.Os.PowerThrottlingOff == true;
+            if (alreadyConfigured)
+                return new RuleEvaluation { Meta = Meta, IsApplicable = true, ApplicabilityReason = reason, AlreadyOptimal = true, CheckOutcome = CheckOutcome.Passed, MetricBadge = "Configured", ExcludedByUser = excludedByUser, CurrentStateSummary = "GlobalTimerRes=1 · PowerThrottlingOff=1", PlannedActionSummary = "Custom Win11 timer/throttling policy already present" };
+
+            bool hasEvidence = HasMeasuredVarianceEvidence(model);
+            if (!hasEvidence)
+            {
+                return new RuleEvaluation
+                {
+                    Meta = Meta, IsApplicable = true,
+                    ApplicabilityReason = "Supported on Win11 desktop, but not justified without workload variance evidence.",
+                    AlreadyOptimal = true,
+                    CheckOutcome = CheckOutcome.MeasurementNeeded,
+                    MetricBadge = "Experimental · measurement needed",
+                    ExcludedByUser = excludedByUser,
+                    CurrentStateSummary = "Windows default timer/throttling (no variance evidence)",
+                    PlannedActionSummary = "Capture a PresentMon workload session before testing experimental timer policy changes"
+                };
+            }
+
             return new RuleEvaluation
             {
-                Meta = Meta, IsApplicable = true, ApplicabilityReason = reason, AlreadyOptimal = opt,
-                CheckOutcome = opt ? CheckOutcome.Passed : CheckOutcome.FixAvailable,
-                MetricBadge = opt ? "Configured" : "Default Win11 throttling",
+                Meta = Meta, IsApplicable = true,
+                ApplicabilityReason = "Justified by captured workload frame-time variance on plugged-in Win11 desktop.",
+                AlreadyOptimal = false,
+                CheckOutcome = CheckOutcome.FixAvailable,
+                MetricBadge = "Experimental · variance detected",
                 ExcludedByUser = excludedByUser,
-                CurrentStateSummary = opt ? "GlobalTimerRes=1 · PowerThrottlingOff=1" : "Windows default timer/throttling",
-                PlannedActionSummary = opt ? "Already configured" : "Enable GlobalTimerResolutionRequests & disable desktop PowerThrottling (reversible)"
+                CurrentStateSummary = "Windows default (workload jitter detected)",
+                PlannedActionSummary = "Test GlobalTimerResolutionRequests=1 & PowerThrottlingOff=1 (isolated, requires restart)"
             };
         }
 
@@ -1164,6 +1255,7 @@ namespace Eve.Core
                 Class = InterventionClass.Automatic,
                 Risk = RiskLevel.Low,
                 Evidence = EvidenceQuality.High,
+                ExecutionTier = 15,
                 RequiresAdmin = false,
                 RequiresRestart = false
             };
@@ -1208,8 +1300,8 @@ namespace Eve.Core
     }
 
     // STAGE 5 (True Debloater): Executable, Reversible Startup Launcher Reduction
-    // Preserves security, audio, GPU drivers, and OEM hardware control utilities (e.g. lghub/iCUE).
-    public class StartupAndLaunchersDebloatRule : IOptimizationRule
+    // Enforces explicit sub-selection and scoped verification so partial selections verify accurately and zero selection makes zero changes.
+    public class StartupAndLaunchersDebloatRule : IOptimizationRule, IScopedVerification
     {
         const string HkcuRun = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
         public RuleMetadata Meta { get; private set; }
@@ -1225,13 +1317,15 @@ namespace Eve.Core
                 VerifiedConditionTitle = "Startup activity looks clean",
                 Summary = "Stop unused launchers and sync tools from starting with Windows while keeping them installed and ready when you open them.",
                 WhyItMatters = "Reduces boot time, background RAM usage, and CPU wakeups without uninstalling anything or breaking peripheral controls.",
-                TechnicalDetail = "Reversibly removes non-essential HKCU\\...\\Run entries categorized as Launcher or CloudSync (preserves OEM hardware control suites, audio, drivers, and security). Full Undo restores original entries.",
+                TechnicalDetail = "Reversibly removes selected HKCU\\...\\Run entries categorized as Launcher or CloudSync (preserves OEM hardware control suites, audio, drivers, and security).",
                 ExpectedBenefit = "Cleaner startup and lower idle background overhead.",
                 Tradeoff = "Selected launchers open on-demand when you click them instead of at sign-in.",
                 Class = InterventionClass.Optional,
                 Justification = JustificationTier.Applicable,
                 Risk = RiskLevel.Low,
                 Evidence = EvidenceQuality.Moderate,
+                ExecutionTier = 15,
+                SupportsSubSelection = true,
                 RequiresAdmin = false,
                 RequiresRestart = false
             };
@@ -1289,25 +1383,39 @@ namespace Eve.Core
         public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
         {
             var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
-            string ignoredRaw = model.GetFact("prefs.ignored_subitems." + Meta.Id, "");
-            var ignoredSet = new HashSet<string>(ignoredRaw.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
-            var trimmable = GetSafeTrimmableEntries(model.Capabilities).Where(t => !ignoredSet.Contains(t.Name)).ToList();
-
-            // Honor per-app sub-selection from FixCompiler when provided!
-            string subSelection = model.GetFact("fix.subitems." + Meta.Id, "");
-            if (!string.IsNullOrEmpty(subSelection))
+            string isExplicit = model.GetFact("fix.subitems.explicit." + Meta.Id, "");
+            if (isExplicit != "true")
             {
-                var allowed = new HashSet<string>(subSelection.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
-                trimmable = trimmable.Where(t => allowed.Contains(t.Name)).ToList();
+                // Backend safeguard: absent selection MUST NOT default to selecting everything!
+                res.Success = true;
+                res.Skipped = true;
+                res.Message = "No explicit startup app selection was provided; zero changes made.";
+                return res;
             }
 
-            if (trimmable.Count == 0) { res.Success = true; res.Skipped = true; res.Message = "No startup entries selected."; return res; }
+            string subSelection = model.GetFact("fix.subitems." + Meta.Id, "");
+            var allowed = new HashSet<string>(subSelection.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
+            if (allowed.Count == 0)
+            {
+                res.Success = true;
+                res.Skipped = true;
+                res.Message = "Explicitly empty selection: zero startup apps chosen.";
+                return res;
+            }
+
+            string ignoredRaw = model.GetFact("prefs.ignored_subitems." + Meta.Id, "");
+            var ignoredSet = new HashSet<string>(ignoredRaw.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
+            var trimmable = GetSafeTrimmableEntries(model.Capabilities)
+                .Where(t => !ignoredSet.Contains(t.Name) && allowed.Contains(t.Name))
+                .ToList();
+
+            if (trimmable.Count == 0) { res.Success = true; res.Skipped = true; res.Message = "Selected startup entries are no longer present or are ignored."; return res; }
             foreach (var entry in trimmable)
                 res.Changes.Add(mutator.DeleteRegistry(RegistryHive.CurrentUser, HkcuRun, entry.Name, dryRun));
             res.Success = true;
             res.Message = dryRun
                 ? ("[Dry-Run] Would pause auto-start for " + trimmable.Count + " selected startup app(s).")
-                : ("Paused auto-start for " + trimmable.Count + " startup app(s) (Undo restores anytime).");
+                : ("Paused auto-start for " + trimmable.Count + " selected startup app(s) (Undo restores anytime).");
             res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
             return res;
         }
@@ -1315,6 +1423,23 @@ namespace Eve.Core
         public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
         {
             return GetSafeTrimmableEntries(after).Count == 0 ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.InsufficientEvidence;
+        }
+
+        // Scoped verification: checks ONLY the startup items actually modified in result.Changes,
+        // so leaving unchosen startup apps enabled STILL verifies cleanly!
+        public OperationVerification VerifyScoped(SystemCapabilities before, SystemCapabilities after, RuleExecutionResult result)
+        {
+            if (after == null)
+                return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Unverified, Detail = "No post-change capabilities available." };
+            if (result.Changes == null || result.Changes.Count == 0)
+                return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Skipped, Detail = "No startup apps were requested for removal." };
+
+            var remaining = new HashSet<string>(after.StartupEntries.Select(s => s.Name), StringComparer.OrdinalIgnoreCase);
+            var notRemoved = result.Changes.Where(c => remaining.Contains(c.ValueName)).Select(c => c.ValueName).ToList();
+            if (notRemoved.Count > 0)
+                return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Failed, Detail = "Selected startup entry still present: " + string.Join(", ", notRemoved) };
+
+            return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Verified, Detail = string.Format("Verified {0} selected startup entry(s) paused.", result.Changes.Count) };
         }
     }
 }

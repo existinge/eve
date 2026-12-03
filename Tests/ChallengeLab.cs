@@ -218,21 +218,23 @@ namespace Eve.Tests
             assert(germanBalancedOk && laptop28WFlagged && flagship42WNormal,
                 "C14 [Localization + TDP Scaling]: recognizes German Balanced GUID; flags 28W/75W laptop but not 42W/450W desktop", "");
 
-            // Challenge 15: Adversarial Manifest Security (Valid hash alone is NOT authorization!)
-            var forgedAuth = new ExecutionManifest { ManifestId = "mf-forged", CreatedUtc = DateTime.UtcNow, MachineFingerprint = "FP1" };
+            // Challenge 15: Adversarial Manifest Security (Valid hash & signature alone are NOT authorization!)
+            long nowMs = FixCompiler.NowMs();
+            var forgedAuth = new ExecutionManifest { ManifestId = "mf-20261203-120000-abcdef", CreatedUnixMs = nowMs, ExpiresUnixMs = nowMs + 600000, Nonce = "0123456789abcdef0123456789abcdef", ConfigSignature = "FP1", HostId = HostIdentity.HostId, TargetUserSid = HostIdentity.UserSid };
             forgedAuth.Operations.Add(new CompiledFixItem { RuleId = "arbitrary.shell_exec", ExecutionOrder = 1 });
-            forgedAuth.IntegrityHash = FixCompiler.ComputeIntegrityHash(forgedAuth);
+            FixCompiler.Sign(forgedAuth);
             string secErr1, secErr2, secErr3;
             bool rejAuth = !FixCompiler.VerifyIntegrity(forgedAuth, "FP1", out secErr1);
 
-            var expiredMf = new ExecutionManifest { ManifestId = "mf-old", CreatedUtc = DateTime.UtcNow.AddMinutes(-25), MachineFingerprint = "FP1" };
+            long oldMs = nowMs - (25L * 60 * 1000);
+            var expiredMf = new ExecutionManifest { ManifestId = "mf-20261203-120000-abcdef", CreatedUnixMs = oldMs, ExpiresUnixMs = oldMs + 600000, Nonce = "0123456789abcdef0123456789abcdef", ConfigSignature = "FP1", HostId = HostIdentity.HostId, TargetUserSid = HostIdentity.UserSid };
             expiredMf.Operations.Add(new CompiledFixItem { RuleId = "os.game_mode", ExecutionOrder = 1 });
-            expiredMf.IntegrityHash = FixCompiler.ComputeIntegrityHash(expiredMf);
+            FixCompiler.Sign(expiredMf);
             bool rejExpired = !FixCompiler.VerifyIntegrity(expiredMf, "FP1", out secErr2);
 
-            var travMf = new ExecutionManifest { ManifestId = "mf-trav", CreatedUtc = DateTime.UtcNow, MachineFingerprint = "FP1" };
-            travMf.Operations.Add(new CompiledFixItem { RuleId = "debloat.startup_and_launchers", ExecutionOrder = 1, SelectedSubItemIds = new List<string> { "..\\..\\System32" } });
-            travMf.IntegrityHash = FixCompiler.ComputeIntegrityHash(travMf);
+            var travMf = new ExecutionManifest { ManifestId = "mf-20261203-120000-abcdef", CreatedUnixMs = nowMs, ExpiresUnixMs = nowMs + 600000, Nonce = "0123456789abcdef0123456789abcdef", ConfigSignature = "FP1", HostId = HostIdentity.HostId, TargetUserSid = HostIdentity.UserSid };
+            travMf.Operations.Add(new CompiledFixItem { RuleId = "debloat.startup_and_launchers", ExecutionOrder = 1, HasExplicitSelection = true, SelectedSubItemIds = new List<string> { "..\\..\\System32" } });
+            FixCompiler.Sign(travMf);
             bool rejTrav = !FixCompiler.VerifyIntegrity(travMf, "FP1", out secErr3);
             assert(rejAuth && rejExpired && rejTrav,
                 "C15 [Worker Authorization Boundary]: rejects re-signed unauthorized rule, expired TTL (>10m), and path-traversal sub-item", "");

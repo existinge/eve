@@ -1,0 +1,445 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using Microsoft.Win32;
+using Eve.Core;
+
+namespace Eve.Tests
+{
+    public static class VeritasTests
+    {
+        class DynamicProbe : ISystemProbe
+        {
+            public Func<SystemCapabilities> DiscoverFunc;
+            public string ProviderKind { get { return "Simulation"; } }
+            public SystemCapabilities Discover() { return DiscoverFunc(); }
+            public PerformanceBaseline CaptureBaseline() { return new PerformanceBaseline { AvailableRamGB = DiscoverFunc().AvailableRamGB }; }
+        }
+
+        class ReturnedFalseRule : IOptimizationRule
+        {
+            public RuleMetadata Meta { get; private set; }
+            public ReturnedFalseRule()
+            {
+                Meta = new RuleMetadata
+                {
+                    Id = "test.returns_false", StageNumber = 5, Domain = "Test", Title = "Fails gracefully",
+                    Class = InterventionClass.Automatic, ExecutionTier = 30
+                };
+            }
+            public bool IsApplicable(SystemIntelligenceModel model, out string reason) { reason = "test"; return true; }
+            public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excl)
+            {
+                return new RuleEvaluation { Meta = Meta, IsApplicable = true, AlreadyOptimal = false, CheckOutcome = CheckOutcome.FixAvailable };
+            }
+            public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+            {
+                return new RuleExecutionResult { RuleId = Meta.Id, Success = false, DryRun = dryRun, Message = "Returned Success=false without throwing" };
+            }
+            public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after) { return VerificationOutcome.ConfigurationFailed; }
+        }
+
+        class HangingWorkerHandle : IWorkerHandle
+        {
+            public int Pid { get { return 999999; } }
+            public bool ExitedFlag = false;
+            public bool HasExited { get { return ExitedFlag; } }
+            public bool WaitForExit(int ms) { return ExitedFlag; }
+            public int ExitCode { get { return 0; } }
+        }
+
+        class FakeWorkerLauncher : IWorkerLauncher
+        {
+            public IWorkerHandle Handle;
+            public IWorkerHandle Launch(string cliPath, string manifestPath) { return Handle; }
+        }
+
+        class CustomConflictRule : IOptimizationRule
+        {
+            public RuleMetadata Meta { get; private set; }
+            public CustomConflictRule(string id, int tier, string[] prereqs, string[] conflicts, bool isolation = false)
+            {
+                Meta = new RuleMetadata
+                {
+                    Id = id, StageNumber = 5, Domain = "Test", Title = id, Class = InterventionClass.Automatic,
+                    ExecutionTier = tier, Prerequisites = prereqs ?? new string[0], ConflictsWith = conflicts ?? new string[0],
+                    RequiresIsolation = isolation
+                };
+            }
+            public bool IsApplicable(SystemIntelligenceModel m, out string r) { r = "ok"; return true; }
+            public RuleEvaluation Evaluate(SystemIntelligenceModel m, bool excl) { return new RuleEvaluation { Meta = Meta, IsApplicable = true, AlreadyOptimal = false, CheckOutcome = CheckOutcome.FixAvailable }; }
+            public RuleExecutionResult Apply(SystemIntelligenceModel m, ISystemMutator mut, bool dryRun) { return new RuleExecutionResult { RuleId = Meta.Id, Success = true }; }
+            public VerificationOutcome Verify(SystemCapabilities b, SystemCapabilities a) { return VerificationOutcome.ConfigVerifiedPerformanceUnmeasured; }
+        }
+
+        public static void RunAll(Action<bool, string, string> assert)
+        {
+            Console.WriteLine("\n[SECTION 7: PROJECT VERITAS — MANDATORY REGRESSION SUITE (SIMULATED OS)]");
+
+            string testRoot = Path.Combine(Path.GetTempPath(), "eve_veritas_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(testRoot);
+
+            // Bind test FixCompiler environment to isolated test folder (never touches host LocalAppData)
+            var origDataDir = FixCompiler.DataDir;
+            var origKeyProv = FixCompiler.KeyProvider;
+            var origNow = FixCompiler.UtcNow;
+            var origHost = HostIdentity.HostIdProvider;
+            var origSid = HostIdentity.UserSidProvider;
+            var origBoot = TrueTunerEngine.BootTimeProvider;
+            var origLauncher = FixCompiler.WorkerLauncher;
+
+            FixCompiler.DataDir = testRoot;
+            byte[] testKey = Encoding.UTF8.GetBytes("0123456789ABCDEF0123456789ABCDEF");
+            FixCompiler.KeyProvider = () => testKey;
+            HostIdentity.HostIdProvider = () => "testhost-0001";
+            HostIdentity.UserSidProvider = () => "S-1-5-21-1001";
+            DateTime fakeNow = new DateTime(2026, 12, 3, 12, 0, 0, DateTimeKind.Utc);
+            FixCompiler.UtcNow = () => fakeNow;
+            TrueTunerEngine.BootTimeProvider = () => fakeNow.AddHours(-2);
+
+            try
+            {
+                // V1. Failure during second mutation of a multi-operation rule (write-ahead journal recovers write #1 even when Apply() throws!)
+                var m1 = new MockMutator();
+                m1.Reg[RegistryHive.LocalMachine + @"\SYSTEM\CurrentControlSet\Control\Session Manager\kernel\GlobalTimerResolutionRequests"] = 0;
+                int w1Calls = 0;
+                m1.WriteInterceptor = (h, sk, vn) =>
+                {
+                    w1Calls++;
+                    return w1Calls == 2 ? new UnauthorizedAccessException("Simulated fail on 2nd write") : null;
+                };
+                var cap1 = BaseDesktop("V1", true);
+                cap1.Os.GlobalTimerRes = false; cap1.Os.PowerThrottlingOff = false;
+                var eng1 = new TrueTunerEngine(new MockProbe { Cap = cap1 }, m1, Path.Combine(testRoot, "s1.json"));
+                // Give workload variance so timer rule runs
+                eng1.State.WorkloadBaselines.Add(new WorkloadCaptureSession { ProcessName = "g.exe", IsValidForComparison = true, AvgFrameTimeMs = 10, FrameTimeStdDevMs = 4.0, StallCount33Ms = 10 });
+                var sess1 = eng1.Tune(true, false);
+                object restoredV1; RegistryValueKind rk1;
+                m1.TryReadRegistry(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "GlobalTimerResolutionRequests", out restoredV1, out rk1);
+                assert(sess1.Outcome == "Failed" && sess1.RolledBack && restoredV1 is int && (int)restoredV1 == 0,
+                    "V1. Mid-rule throw on 2nd write rolls back 1st write via durable write-ahead journal", "");
+
+                // V2. Returned Success=false without an exception triggers full transactional rollback
+                var m2 = new MockMutator();
+                m2.Reg[RegistryHive.CurrentUser + @"\Software\Microsoft\GameBar\AllowAutoGameMode"] = 0;
+                var cap2 = BaseDesktop("V2", false);
+                var customRules = new List<IOptimizationRule> { new WindowsGameModeRule(), new ReturnedFalseRule() };
+                var eng2 = new TrueTunerEngine(new MockProbe { Cap = cap2 }, m2, Path.Combine(testRoot, "s2.json"), customRules);
+                var sess2 = eng2.Tune(false, false);
+                object gmAfter2; RegistryValueKind gmk2;
+                m2.TryReadRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\GameBar", "AllowAutoGameMode", out gmAfter2, out gmk2);
+                assert(sess2.Outcome == "Failed" && sess2.RolledBack && gmAfter2 is int && (int)gmAfter2 == 0,
+                    "V2. Returned Success=false (no throw) triggers transactional rollback of earlier rule", "");
+
+                // V3. Power plan rollback restores original High Performance GUID cleanly
+                var m3 = new MockMutator { PowerPlan = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" };
+                var cap3 = BaseDesktop("V3-Laptop", false);
+                cap3.FormFactor = FormFactor.Laptop;
+                cap3.Os.ActivePowerPlanGuid = m3.PowerPlan;
+                cap3.Os.ActivePowerPlanName = "High performance";
+                var eng3 = new TrueTunerEngine(new MockProbe { Cap = cap3 }, m3, Path.Combine(testRoot, "s3.json"));
+                var sess3 = eng3.Tune(true, false);
+                bool changedToBal = m3.PowerPlan.Equals("381b4222-f694-41f0-9685-ff5bb260df2e", StringComparison.OrdinalIgnoreCase);
+                bool rb3 = eng3.RollbackSession(sess3.SessionId);
+                bool restoredHigh = m3.PowerPlan.Equals("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", StringComparison.OrdinalIgnoreCase);
+                assert(changedToBal && rb3 && restoredHigh,
+                    "V3. Power plan change journaled and restored back to original High Performance GUID", "");
+
+                // V4. Failed rollback marks RecoveryRequired (RolledBack=false), allowing retry that succeeds cleanly
+                var m4 = new MockMutator();
+                m4.Reg[RegistryHive.CurrentUser + @"\Software\Microsoft\GameBar\AllowAutoGameMode"] = 0;
+                var cap4 = BaseDesktop("V4", false);
+                var eng4 = new TrueTunerEngine(new MockProbe { Cap = cap4 }, m4, Path.Combine(testRoot, "s4.json"));
+                var sess4 = eng4.Tune(false, false);
+                m4.WriteInterceptor = (h, sk, vn) => new UnauthorizedAccessException("Transient rollback lock");
+                bool firstRb = eng4.RollbackSession(sess4.SessionId);
+                bool markedRecReq = !firstRb && !sess4.RolledBack && sess4.RollbackState == "RecoveryRequired";
+                m4.WriteInterceptor = null;
+                bool retryRb = eng4.RollbackSession(sess4.SessionId);
+                assert(markedRecReq && retryRb && sess4.RolledBack && sess4.RollbackState == "RolledBack",
+                    "V4. Failed rollback sets RecoveryRequired (RolledBack=false) and allows successful retry", "");
+
+                // V5. State persistence failure prevents mutation; backup recovery + corrupt quarantine work
+                string badStatePath = Path.Combine(testRoot, "locked_dir");
+                File.WriteAllText(badStatePath, "not a dir"); // File blocking directory creation!
+                var m5 = new MockMutator();
+                m5.Reg[RegistryHive.CurrentUser + @"\Software\Microsoft\GameBar\AllowAutoGameMode"] = 0;
+                var eng5 = new TrueTunerEngine(new MockProbe { Cap = BaseDesktop("V5", false) }, m5, Path.Combine(badStatePath, "state.json"));
+                bool threwPersist = false;
+                try { eng5.Tune(false, false); } catch (PersistenceException) { threwPersist = true; }
+                string backupTestPath = Path.Combine(testRoot, "bak_state.json");
+                DurableFile.WriteChecksummed(backupTestPath, "{\"LastMachineFingerprint\":\"GEN1\"}");
+                DurableFile.WriteChecksummed(backupTestPath, "{\"LastMachineFingerprint\":\"GEN2\"}");
+                File.WriteAllText(backupTestPath, "{corrupt json!");
+                var eng5b = new TrueTunerEngine(new MockProbe { Cap = BaseDesktop("V5b", false) }, new MockMutator(), backupTestPath);
+                assert(threwPersist && m5.WriteCount == 0 && eng5b.State.LastMachineFingerprint == "GEN1" && eng5b.StateLoadWarning.Length > 0,
+                    "V5. Persistence failure blocks OS writes (0 writes); damaged primary state recovers cleanly from .bak", "");
+
+                // V6. Process interruption mid-tuning: open journal reconciled safely on next startup
+                string s6Path = Path.Combine(testRoot, "s6.json");
+                var m6 = new MockMutator();
+                m6.Reg[RegistryHive.CurrentUser + @"\Software\Microsoft\GameBar\AllowAutoGameMode"] = 0;
+                var eng6 = new TrueTunerEngine(new MockProbe { Cap = BaseDesktop("V6", false) }, m6, s6Path);
+                var jMut6 = new JournalingMutator(m6);
+                using (var crashHandle = eng6.Journal.BeginSession("mf-20261203-120000-c0c0c0", "S-1-5-21-1001"))
+                {
+                    jMut6.Active = crashHandle;
+                    jMut6.CurrentRuleId = "os.game_mode";
+                    jMut6.WriteRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\GameBar", "AllowAutoGameMode", 1, RegistryValueKind.DWord, false);
+                    // Simulate crash: dispose without SetState("Completed") -> leaves State == "Open"!
+                }
+                object duringCrash; RegistryValueKind rk6;
+                m6.TryReadRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\GameBar", "AllowAutoGameMode", out duringCrash, out rk6);
+                string recMsg = eng6.ReconcileInterruptedSessions();
+                object afterRec; RegistryValueKind rk6b;
+                m6.TryReadRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\GameBar", "AllowAutoGameMode", out afterRec, out rk6b);
+                assert((int)duringCrash == 1 && (int)afterRec == 0 && recMsg.Contains("Reconciled 1"),
+                    "V6. Process crash leaving Open journal is detected and cleanly rolled back by ReconcileInterruptedSessions", "");
+
+                // V7. Elevated worker timeout keeps artifacts/lock and blocks overlapping execution
+                var fakeWorker = new HangingWorkerHandle();
+                FixCompiler.WorkerLauncher = new FakeWorkerLauncher { Handle = fakeWorker };
+                FixCompiler.WorkerTimeoutMs = 10;
+                var cap7 = BaseDesktop("V7", false);
+                cap7.Os.GlobalTimerRes = false; cap7.Os.PowerThrottlingOff = false;
+                var eng7Scan = new TrueTunerEngine(new MockProbe { Cap = cap7 }, new ReadOnlySimulationMutator(), Path.Combine(testRoot, "s7.json"));
+                eng7Scan.State.WorkloadBaselines.Add(new WorkloadCaptureSession { ProcessName = "g.exe", IsValidForComparison = true, AvgFrameTimeMs = 10, FrameTimeStdDevMs = 4.0, StallCount33Ms = 10 });
+                var rep7 = eng7Scan.ScanAndPlan();
+                var mf7 = FixCompiler.Compile(rep7, new[] { "cpu.timer_and_throttling" }, false); // RequiresAdmin == true -> launches elevated worker
+                string err7;
+                var execHang = InvokeExecuteTimeoutHelper(fakeWorker, rep7, mf7, testRoot, out err7);
+                var overlapRes = FixCompiler.Execute(new TrueTunerEngine(new MockProbe { Cap = cap7 }, new MockMutator { IsElevated = false }, Path.Combine(testRoot, "s7b.json")), mf7);
+                fakeWorker.ExitedFlag = true; // cleanup
+                FixCompiler.CheckWorkerBusy();
+                try { foreach (var f in Directory.GetFiles(FixCompiler.ManifestDir, "mf-*")) File.Delete(f); } catch { }
+                assert(mf7.RequiresElevation && execHang.WorkerStillRunning && overlapRes.WorkerStillRunning && err7.Length > 0,
+                    "V7. Worker timeout keeps artifacts intact and blocks overlapping tuning session until exited", "");
+
+                // V8 & V9 & V10. Replay prevention, expiration, missing/invalid timestamps, forged hash authorization bounds
+                var m8 = new MockMutator();
+                var eng8 = new TrueTunerEngine(new MockProbe { Cap = BaseDesktop("V8", false) }, m8, Path.Combine(testRoot, "s8.json"));
+                var rep8 = eng8.ScanAndPlan();
+                var mf8 = FixCompiler.Compile(rep8, new[] { "os.game_mode" }, false);
+                eng8.ExecuteManifest(mf8);
+                bool replayBlocked = false;
+                try { eng8.ExecuteManifest(mf8); } catch (ManifestRejectedException ex) { replayBlocked = ex.Message.Contains("Replay"); }
+
+                var mfExp = FixCompiler.Compile(rep8, new[] { "os.game_mode" }, false);
+                fakeNow = fakeNow.AddMinutes(12);
+                string expErr;
+                bool expBlocked = !FixCompiler.VerifyIntegrity(mfExp, rep8.Capabilities.MachineFingerprint, out expErr) && expErr.Contains("Expired");
+                fakeNow = fakeNow.AddMinutes(-12);
+
+                var mfNoTs = FixCompiler.Compile(rep8, new[] { "os.game_mode" }, false);
+                mfNoTs.CreatedUnixMs = 0; FixCompiler.Sign(mfNoTs);
+                string tsErr;
+                bool noTsBlocked = !FixCompiler.VerifyIntegrity(mfNoTs, rep8.Capabilities.MachineFingerprint, out tsErr) && tsErr.Contains("timestamps");
+
+                var mfBadOp = FixCompiler.Compile(rep8, new[] { "os.game_mode" }, false);
+                mfBadOp.Operations[0].RequiresAdmin = !mfBadOp.Operations[0].RequiresAdmin;
+                FixCompiler.Sign(mfBadOp); // Signed with valid key — integrity hash alone MUST NOT authorize wrong privilege flags!
+                string opErr;
+                bool privMismatchBlocked = !FixCompiler.VerifyIntegrity(mfBadOp, rep8.Capabilities.MachineFingerprint, out opErr) && opErr.Contains("privilege");
+                assert(replayBlocked && expBlocked && noTsBlocked && privMismatchBlocked,
+                    "V8-V10. Blocks replayed nonce, expired TTL, unset CreatedUnixMs, and re-signed mismatched privilege flags", "");
+
+                // V11 & V12. Explicitly empty startup selection -> 0 deletions; partial startup selection -> Scoped Verified!
+                var m11 = new MockMutator();
+                m11.Reg[RegistryHive.CurrentUser + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Steam"] = "C:\\Steam.exe";
+                m11.Reg[RegistryHive.CurrentUser + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\EpicGamesLauncher"] = "C:\\Epic.exe";
+                var cap11 = BaseDesktop("V11", true);
+                cap11.StartupEntries.Add(new StartupEntryInfo { Name = "Steam", Scope = "HKCU", Category = "Launcher" });
+                cap11.StartupEntries.Add(new StartupEntryInfo { Name = "EpicGamesLauncher", Scope = "HKCU", Category = "Launcher" });
+
+                var dynProbe11 = new DynamicProbe
+                {
+                    DiscoverFunc = () =>
+                    {
+                        var clone = BaseDesktop("V11", true);
+                        object v; RegistryValueKind k;
+                        if (m11.TryReadRegistry(RegistryHive.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "Steam", out v, out k))
+                            clone.StartupEntries.Add(new StartupEntryInfo { Name = "Steam", Scope = "HKCU", Category = "Launcher" });
+                        if (m11.TryReadRegistry(RegistryHive.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "EpicGamesLauncher", out v, out k))
+                            clone.StartupEntries.Add(new StartupEntryInfo { Name = "EpicGamesLauncher", Scope = "HKCU", Category = "Launcher" });
+                        return clone;
+                    }
+                };
+                var eng11 = new TrueTunerEngine(dynProbe11, m11, Path.Combine(testRoot, "s11.json"));
+                var emptyRes = new StartupAndLaunchersDebloatRule().Apply(eng11.ScanAndPlan().Model, m11, false);
+                bool absentDidNothing = emptyRes.Skipped && m11.Reg.Count == 2;
+
+                var rep11 = eng11.ScanAndPlan();
+                var emptyMf = FixCompiler.Compile(rep11, new[] { "debloat.startup_and_launchers" }, false, new Dictionary<string, List<string>> { { "debloat.startup_and_launchers", new List<string>() } });
+                bool emptyCompilerRejected = emptyMf.Operations.Count == 0 && m11.Reg.Count == 2;
+
+                var partMf = FixCompiler.Compile(rep11, new[] { "debloat.startup_and_launchers" }, false, new Dictionary<string, List<string>> { { "debloat.startup_and_launchers", new List<string> { "EpicGamesLauncher" } } });
+                var sess11 = eng11.ExecuteManifest(partMf);
+                bool steamKeptEpicRemoved = m11.Reg.ContainsKey(RegistryHive.CurrentUser + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Steam") &&
+                                            !m11.Reg.ContainsKey(RegistryHive.CurrentUser + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\EpicGamesLauncher");
+                assert(absentDidNothing && emptyCompilerRejected && steamKeptEpicRemoved && sess11.Verification.Overall == VerificationOutcome.ConfigVerifiedPerformanceUnmeasured,
+                    "V11-V12. Empty/absent startup selection deletes 0 apps; partial selection verifies cleanly via IScopedVerification", "");
+
+                // V13. No-session Verify() returns NotRun; RestartRequired preserved until reboot
+                var eng13Empty = new TrueTunerEngine(new MockProbe { Cap = BaseDesktop("V13E", true) }, new MockMutator(), Path.Combine(testRoot, "s13e.json"));
+                bool noSessNotRun = eng13Empty.Verify() == VerificationOutcome.NotRun;
+
+                var m13 = new MockMutator();
+                var cap13 = BaseDesktop("V13R", true);
+                cap13.Os.GlobalTimerRes = false; cap13.Os.PowerThrottlingOff = false;
+                var eng13 = new TrueTunerEngine(new MockProbe { Cap = cap13 }, m13, Path.Combine(testRoot, "s13.json"));
+                eng13.State.WorkloadBaselines.Add(new WorkloadCaptureSession { ProcessName = "g.exe", IsValidForComparison = true, AvgFrameTimeMs = 10, FrameTimeStdDevMs = 4.0, StallCount33Ms = 10 });
+                var mf13 = FixCompiler.Compile(eng13.ScanAndPlan(), new[] { "cpu.timer_and_throttling" }, false);
+                var sess13 = eng13.ExecuteManifest(mf13);
+                var initialVerify13 = sess13.Verification != null ? sess13.Verification.Overall : VerificationOutcome.NotRun;
+                // Re-running Verify before reboot MUST preserve RestartRequired!
+                var stillRestart = eng13.Verify();
+                cap13.Os.GlobalTimerRes = true; cap13.Os.PowerThrottlingOff = true;
+                TrueTunerEngine.BootTimeProvider = () => fakeNow.AddMinutes(5); // Reboot happened after session!
+                var afterBootVerify = eng13.Verify();
+                TrueTunerEngine.BootTimeProvider = () => fakeNow.AddHours(-2);
+                assert(noSessNotRun && initialVerify13 == VerificationOutcome.RestartRequired && stillRestart == VerificationOutcome.RestartRequired && afterBootVerify == VerificationOutcome.ConfigVerifiedPerformanceUnmeasured,
+                    "V13. Verify() with no session returns NotRun; RestartRequired preserved until post-session reboot",
+                    string.Format("init={0} still={1} afterBoot={2}", initialVerify13, stillRestart, afterBootVerify));
+
+                // V14. Exact typed registry recovery (Binary, MultiString, ExpandString, QWord, Conflict preservation)
+                var m14 = new MockMutator();
+                byte[] binOrig = new byte[] { 1, 2, 0xFF, 0x7A };
+                string[] multiOrig = new[] { "alpha", "beta", "gamma" };
+                m14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Bin", binOrig, RegistryValueKind.Binary, false);
+                m14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Multi", multiOrig, RegistryValueKind.MultiString, false);
+                m14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Exp", "%TEMP%\\eve", RegistryValueKind.ExpandString, false);
+                m14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Qw", 1234567890123L, RegistryValueKind.QWord, false);
+
+                var j14 = new RecoveryJournal(Path.Combine(testRoot, "j14"));
+                var jm14 = new JournalingMutator(m14);
+                using (var h14 = j14.BeginSession("mf-20261203-120000-e14e14", "S-1-5-21-1001"))
+                {
+                    jm14.Active = h14;
+                    jm14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Bin", new byte[] { 9 }, RegistryValueKind.Binary, false);
+                    jm14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Multi", new[] { "x" }, RegistryValueKind.MultiString, false);
+                    jm14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Exp", "changed", RegistryValueKind.ExpandString, false);
+                    jm14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Qw", 42L, RegistryValueKind.QWord, false);
+                    h14.SetState("Completed");
+                }
+                using (var hr14 = j14.OpenForRecovery("mf-20261203-120000-e14e14"))
+                {
+                    var rb14 = JournalRollback.Run(hr14, m14);
+                    bool exactTypes = rb14.FullyRestored &&
+                        ((byte[])m14.Reg[RegistryHive.CurrentUser + @"\Software\EveTest\Bin"]).SequenceEqual(binOrig) &&
+                        ((string[])m14.Reg[RegistryHive.CurrentUser + @"\Software\EveTest\Multi"]).SequenceEqual(multiOrig) &&
+                        m14.RegKind[RegistryHive.CurrentUser + @"\Software\EveTest\Exp"] == RegistryValueKind.ExpandString &&
+                        (long)m14.Reg[RegistryHive.CurrentUser + @"\Software\EveTest\Qw"] == 1234567890123L;
+                    assert(exactTypes, "V14. Exact typed registry recovery preserves Binary, MultiString, ExpandString, and QWord", "");
+                }
+
+                // V15. DirectXFlipModelRule preserves existing GpuPreference=1 & custom flags without forcing GpuPreference=2
+                var cap15 = BaseDesktop("V15", true);
+                cap15.DiscoveredGameExes.Add(@"C:\Games\game.exe");
+                cap15.DirectXFlipPreferences[@"C:\Games\game.exe"] = "GpuPreference=1;AutoHDR=1;VRROptimizeEnable=1;";
+                var m15 = new MockMutator();
+                m15.WriteRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", @"C:\Games\game.exe", "GpuPreference=1;AutoHDR=1;VRROptimizeEnable=1;", RegistryValueKind.String, false);
+                var eng15 = new TrueTunerEngine(new MockProbe { Cap = cap15 }, m15, Path.Combine(testRoot, "s15.json"));
+                eng15.Tune(false, false);
+                string mergedVal = m15.Reg[RegistryHive.CurrentUser + @"\Software\Microsoft\DirectX\UserGpuPreferences\C:\Games\game.exe"].ToString();
+                assert(mergedVal.Contains("GpuPreference=1") && mergedVal.Contains("AutoHDR=1") && mergedVal.Contains("VRROptimizeEnable=1") && mergedVal.Contains("SwapEffectUpgradeEnable=1") && !mergedVal.Contains("GpuPreference=2"),
+                    "V15. DirectX preference merge keeps existing GpuPreference=1, AutoHDR, and VRR without overwriting", "");
+
+                // V16. Dependency compiler: bidirectional conflict + prerequisite cascade + isolation order
+                var depRules = new List<IOptimizationRule>
+                {
+                    new CustomConflictRule("rule.a", 10, null, null, isolation: false),
+                    new CustomConflictRule("rule.b", 5, new[] { "rule.a" }, null, isolation: false), // needs rule.a first despite lower tier
+                    new CustomConflictRule("rule.iso", 90, null, new[] { "rule.b" }, isolation: true) // conflicts bidirectionally with rule.b
+                };
+                var depEng = new TrueTunerEngine(new MockProbe { Cap = BaseDesktop("V16", true) }, new ReadOnlySimulationMutator(), Path.Combine(testRoot, "s16.json"), depRules);
+                var depRep = depEng.ScanAndPlan();
+                var depMf = FixCompiler.Compile(depRep, new[] { "rule.b", "rule.a", "rule.iso" }, false);
+                bool prereqOrdered = depMf.Operations.Count == 2 && depMf.Operations[0].RuleId == "rule.a" && depMf.Operations[1].RuleId == "rule.b" &&
+                                     depMf.Rejected.Any(x => x.RuleId == "rule.iso" && x.Reason.Contains("Conflicts"));
+                assert(prereqOrdered, "V16. Dependency compiler resolves prerequisites before dependents and enforces bidirectional conflicts", "");
+
+                // V17. Diagnostic privacy allowlist blocks injected identifying strings
+                var privCap = BaseDesktop("V17-SecretMachine-999", true);
+                privCap.Cpu.Name = "Custom-SecretOwnerPC-i9";
+                privCap.StartupEntries.Add(new StartupEntryInfo { Name = "JohnDoePrivateScript", ExecutableName = @"C:\Users\JohnDoe\secret.exe", Scope = "HKCU", Category = "Launcher" });
+                privCap.ObsConfig = new ObsConfigInfo { IsInstalled = true, ProfileName = "JohnDoeRealName", Encoder = "obs_nvenc_h264_tex", Preset = "P2", RateControl = "CQP" };
+                privCap.DiscoveredGameExes.Add(@"C:\Users\JohnDoe\Games\SecretGame.exe");
+                privCap.Sensors.Add(new SensorReading { Key = "secret.serial", Note = "Serial=SN123456" });
+                var privEng = new TrueTunerEngine(new MockProbe { Cap = privCap }, new ReadOnlySimulationMutator(), Path.Combine(testRoot, "s17.json"));
+                string anonJson = privEng.ExportAnonymizedSnapshot();
+                assert(!anonJson.Contains("JohnDoe") && !anonJson.Contains("SecretOwner") && !anonJson.Contains("SecretGame") && !anonJson.Contains("SN123456"),
+                    "V17. Export allowlist strips injected personal paths, script names, profile names, and sensor notes", "");
+
+                // V18. Timer experimental gating + PresentMon quoted CSV & attribution honesty
+                var cap18 = BaseDesktop("V18", true);
+                cap18.Os.GlobalTimerRes = false; cap18.Os.PowerThrottlingOff = false;
+                var r18NoEv = new TrueTunerEngine(new MockProbe { Cap = cap18 }, new ReadOnlySimulationMutator(), Path.Combine(testRoot, "s18.json")).ScanAndPlan();
+                var timerEvalNoEv = r18NoEv.Evaluations.First(e => e.Meta.Id == "cpu.timer_and_throttling");
+                string quotedCsv = "\"Application\",\"FrameTime\",\"TimeInSeconds\"\n\"r5,apex.exe\",6.0,0.0\n";
+                var parsedSess = PresentMonWorkloadMonitor.AnalyzePresentMonCsv(quotedCsv, "r5,apex.exe", cap18, "Low");
+                var parsedQuoted = PresentMonWorkloadMonitor.ParseCsvLine("\"r5,apex.exe\",6.0,0.0");
+                var wLow = new WorkloadCaptureSession { ProcessName = "g.exe", Resolution = "1920x1080", QualityContext = "Low", AvgFps = 150, Low1PctFps = 120, Low01PctFps = 90, SampleCount = 1000, DurationSeconds = 12, IsValidForComparison = true, Low01PctPreliminary = true, BlockMeanFps = new List<double> { 148, 151, 150, 151, 149 } };
+                var wHigh = new WorkloadCaptureSession { ProcessName = "g.exe", Resolution = "1920x1080", QualityContext = "Low", AvgFps = 170, Low1PctFps = 135, Low01PctFps = 100, SampleCount = 1000, DurationSeconds = 12, IsValidForComparison = true, Low01PctPreliminary = true, BlockMeanFps = new List<double> { 169, 171, 170, 170, 170 } };
+                var cmp18 = PresentMonWorkloadMonitor.CompareSessions(wLow, wHigh, "mf-between");
+                assert(timerEvalNoEv.CheckOutcome == CheckOutcome.MeasurementNeeded && timerEvalNoEv.AlreadyOptimal &&
+                       parsedQuoted.Length == 3 && parsedQuoted[0] == "r5,apex.exe" && parsedSess.SampleCount == 1 &&
+                       !cmp18.AttributableToEve && cmp18.Limitations.Any(l => l.Contains("preliminary")),
+                    "V18. Experimental timer rule requires workload variance; quoted CSV parses safely and comparison denies unproven causation", "");
+            }
+            finally
+            {
+                FixCompiler.DataDir = origDataDir;
+                FixCompiler.KeyProvider = origKeyProv;
+                FixCompiler.UtcNow = origNow;
+                HostIdentity.HostIdProvider = origHost;
+                HostIdentity.UserSidProvider = origSid;
+                TrueTunerEngine.BootTimeProvider = origBoot;
+                FixCompiler.WorkerLauncher = origLauncher;
+                FixCompiler.WorkerTimeoutMs = 180000;
+                try { Directory.Delete(testRoot, true); } catch { }
+            }
+        }
+
+        static ElevatedExecutionResult InvokeExecuteTimeoutHelper(IWorkerHandle handle, EngineReport rep, ExecutionManifest mf, string testRoot, out string err)
+        {
+            // Temporarily point BaseDirectory check isn't needed if eve-cli.exe sits next to Eve.Tests.exe (which it does!)
+            var eng = new TrueTunerEngine(new MockProbe { Cap = rep.Capabilities }, new MockMutator { IsElevated = false }, Path.Combine(testRoot, "s7_exec.json"));
+            var res = FixCompiler.Execute(eng, mf);
+            err = res.ErrorMessage;
+            return res;
+        }
+
+        static SystemCapabilities BaseDesktop(string fp, bool configured)
+        {
+            return new SystemCapabilities
+            {
+                MachineFingerprint = fp,
+                FormFactor = FormFactor.Desktop,
+                TotalRamGB = 32,
+                AvailableRamGB = 24,
+                Cpu = new CpuInfo { Name = "Test CPU", Vendor = "AMD", PhysicalCores = 8, LogicalThreads = 16 },
+                Gpus = new List<GpuInfo> { new GpuInfo { Name = "Test GPU", Vendor = "NVIDIA", PcieGenCurrent = 4, PcieWidthCurrent = 16, PowerDrawW = 20, UtilPct = 2, TempC = 40 } },
+                Displays = new List<DisplayDeviceInfo> { new DisplayDeviceInfo { Name = "D1", Width = 1920, Height = 1080, RefreshHz = 144, IsPrimary = true } },
+                Drives = new List<StorageInfo> { new StorageInfo { DriveLetter = "C", MediaType = "SSD", SizeGB = 1000, FreeGB = 500 } },
+                Networks = new List<NetworkInfo> { new NetworkInfo { Name = "Eth", IsEthernet = true, LinkSpeed = "1 Gbps" } },
+                Audio = new AudioInfo { ActiveRenderDevices = new List<string> { "Speakers" } },
+                Os = new OsInfo
+                {
+                    BuildNumber = 22631,
+                    ActivePowerPlanGuid = "381b4222-f694-41f0-9685-ff5bb260df2e",
+                    ActivePowerPlanName = "Balanced",
+                    GameModeEnabled = configured,
+                    GameDvrEnabled = false,
+                    SysMainDisabled = false,
+                    GlobalTimerRes = configured,
+                    PowerThrottlingOff = configured,
+                    HagsEnabled = true,
+                    IsElevated = true
+                },
+                RunningProcesses = new List<string> { "explorer" }
+            };
+        }
+    }
+}

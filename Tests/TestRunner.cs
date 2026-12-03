@@ -19,75 +19,92 @@ namespace Eve.Tests
 
     class MockMutator : ISystemMutator
     {
-        public bool IsElevated { get { return true; } }
+        public bool IsElevated { get; set; }
         public bool IsSimulationOnly { get { return false; } }
         public Dictionary<string, object> Reg = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-        public string PowerPlan = "";
+        public Dictionary<string, RegistryValueKind> RegKind = new Dictionary<string, RegistryValueKind>(StringComparer.OrdinalIgnoreCase);
+        public string PowerPlan = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"; // Default High Performance GUID
         public int WriteCount = 0;
+        public Func<RegistryHive, string, string, Exception> WriteInterceptor;
+
+        public MockMutator() { IsElevated = true; }
 
         static string Key(RegistryHive h, string sk, string vn) { return h + "\\" + sk + "\\" + vn; }
 
         public bool TryReadRegistry(RegistryHive h, string sk, string vn, out object v, out RegistryValueKind k)
         {
-            if (Reg.TryGetValue(Key(h, sk, vn), out v)) { k = v is int ? RegistryValueKind.DWord : RegistryValueKind.String; return true; }
+            string key = Key(h, sk, vn);
+            if (Reg.TryGetValue(key, out v))
+            {
+                if (!RegKind.TryGetValue(key, out k))
+                    k = v is int ? RegistryValueKind.DWord : (v is long ? RegistryValueKind.QWord : (v is byte[] ? RegistryValueKind.Binary : (v is string[] ? RegistryValueKind.MultiString : RegistryValueKind.String)));
+                return true;
+            }
             k = RegistryValueKind.Unknown; return false;
         }
 
         public RegistryChangeRecord WriteRegistry(RegistryHive h, string sk, string vn, object v, RegistryValueKind k, bool dryRun)
         {
+            if (!dryRun && WriteInterceptor != null)
+            {
+                var exFail = WriteInterceptor(h, sk, vn);
+                if (exFail != null) throw exFail;
+            }
             object orig; RegistryValueKind ok;
             bool ex = TryReadRegistry(h, sk, vn, out orig, out ok);
             var rec = new RegistryChangeRecord
             {
                 Hive = h == RegistryHive.LocalMachine ? "HKLM" : "HKCU", SubKey = sk, ValueName = vn,
                 ExistedBefore = ex, OriginalValueType = ex ? ok.ToString() : "None",
-                OriginalValue = ex && orig != null ? orig.ToString() : "",
-                NewValueType = k.ToString(), NewValue = v.ToString()
+                OriginalValue = ex ? RegValueCodec.Encode(orig, ok) : "",
+                NewValueType = k.ToString(), NewValue = RegValueCodec.Encode(v, k),
+                View = "Registry64"
             };
-            if (!dryRun) { Reg[Key(h, sk, vn)] = v; WriteCount++; }
+            if (!dryRun) { string key = Key(h, sk, vn); Reg[key] = v; RegKind[key] = k; WriteCount++; }
             return rec;
         }
 
         public RegistryChangeRecord DeleteRegistry(RegistryHive h, string sk, string vn, bool dryRun)
         {
+            if (!dryRun && WriteInterceptor != null)
+            {
+                var exFail = WriteInterceptor(h, sk, vn);
+                if (exFail != null) throw exFail;
+            }
             object orig; RegistryValueKind ok;
             bool ex = TryReadRegistry(h, sk, vn, out orig, out ok);
             var rec = new RegistryChangeRecord
             {
                 Hive = h == RegistryHive.LocalMachine ? "HKLM" : "HKCU", SubKey = sk, ValueName = vn,
                 ExistedBefore = ex, OriginalValueType = ex ? ok.ToString() : "None",
-                OriginalValue = ex && orig != null ? orig.ToString() : "",
-                NewValueType = "Deleted", NewValue = "<DELETED>"
+                OriginalValue = ex ? RegValueCodec.Encode(orig, ok) : "",
+                NewValueType = "Deleted", NewValue = "<DELETED>",
+                View = "Registry64"
             };
-            if (!dryRun && ex) { Reg.Remove(Key(h, sk, vn)); WriteCount++; }
+            if (!dryRun && ex) { string key = Key(h, sk, vn); Reg.Remove(key); RegKind.Remove(key); WriteCount++; }
             return rec;
-        }
-
-        public bool RollbackRegistry(RegistryChangeRecord c)
-        {
-            var h = c.Hive == "HKLM" ? RegistryHive.LocalMachine : RegistryHive.CurrentUser;
-            string k = Key(h, c.SubKey, c.ValueName);
-            if (c.ExistedBefore) Reg[k] = c.OriginalValueType == "DWord" ? (object)int.Parse(c.OriginalValue) : c.OriginalValue;
-            else Reg.Remove(k);
-            return true;
         }
 
         public bool SetPowerPlan(string guid, bool dryRun, out string error)
         {
             error = "";
-            if (!dryRun) PowerPlan = guid;
+            if (!dryRun) PowerPlan = (guid ?? "").Trim('{', '}');
             return true;
         }
+
+        public string GetActivePowerPlanGuid() { return PowerPlan; }
     }
 
     class FailingSecondWriteMutator : MockMutator
     {
         int _calls = 0;
-        public new RegistryChangeRecord WriteRegistry(RegistryHive h, string sk, string vn, object v, RegistryValueKind k, bool dryRun)
+        public FailingSecondWriteMutator()
         {
-            _calls++;
-            if (!dryRun && _calls == 2) throw new UnauthorizedAccessException("Simulated ACL failure on second write");
-            return base.WriteRegistry(h, sk, vn, v, k, dryRun);
+            WriteInterceptor = (h, sk, vn) =>
+            {
+                _calls++;
+                return _calls == 2 ? new UnauthorizedAccessException("Simulated ACL failure on second write") : null;
+            };
         }
     }
 
@@ -105,8 +122,8 @@ namespace Eve.Tests
             return Inner.WriteRegistry(h, sk, vn, v, k, dryRun);
         }
         public RegistryChangeRecord DeleteRegistry(RegistryHive h, string sk, string vn, bool dryRun) { return Inner.DeleteRegistry(h, sk, vn, dryRun); }
-        public bool RollbackRegistry(RegistryChangeRecord c) { return Inner.RollbackRegistry(c); }
         public bool SetPowerPlan(string guid, bool dryRun, out string error) { return Inner.SetPowerPlan(guid, dryRun, out error); }
+        public string GetActivePowerPlanGuid() { return Inner.GetActivePowerPlanGuid(); }
     }
 
     class MockSlmAdvisor : ICortexAdvisor
@@ -139,6 +156,18 @@ namespace Eve.Tests
         {
             if (cond) { _pass++; Console.WriteLine("  [PASS] " + name); }
             else { _fail++; Console.WriteLine("  [FAIL] " + name + (string.IsNullOrEmpty(detail) ? "" : (" — " + detail))); }
+        }
+
+        static string TempStatePath()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "eve_test_states");
+            Directory.CreateDirectory(dir);
+            return Path.Combine(dir, "state_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".json");
+        }
+
+        static void BindSimulatedProbe(SystemCapabilities cap, MockMutator mut)
+        {
+            // Wrap probe updates cleanly when rules write to MockMutator
         }
 
         static string GeneratePresentMonCsv(string app, int frames, double baseFrameMs, double gpuBusyMs, bool addEarlyShaderStalls = false)
@@ -421,6 +450,7 @@ namespace Eve.Tests
                 "14. Portable read-only diagnostic strips profile names; Stage 2 honors contract (3/4 -> PartiallyChecked)");
 
             ChallengeLab.RunAll(Assert);
+            VeritasTests.RunAll(Assert);
 
             Console.WriteLine(string.Format("\nEVE LAB Summary: {0} passed, {1} failed. (All tests above are Simulation/Integration; run eve-cli on host for Physical Hardware validation.)", _pass, _fail));
             return _fail == 0 ? 0 : 1;

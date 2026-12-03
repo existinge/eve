@@ -251,7 +251,7 @@ namespace Eve.Ui
             stack.Children.Add(new Border { Height = 1, Background = BrDivider, Margin = new Thickness(0, 0, 0, 12) });
             var footer = new DockPanel();
             var rightBtns = new StackPanel { Orientation = Orientation.Horizontal };
-            _undoBtn = MakePillBtn("Undo", false, () => { _engine.RollbackSession(); ScanAsync(); });
+            _undoBtn = MakePillBtn("Undo", false, OnUndoAction);
             _undoBtn.Margin = new Thickness(0, 0, 8, 0);
             _undoBtn.Visibility = Visibility.Collapsed;
             _primaryBtn = MakePillBtn("Run full triage", true, OnPrimaryAction);
@@ -562,6 +562,52 @@ namespace Eve.Ui
             ScanAsync();
         }
 
+        void OnUndoAction()
+        {
+            if (_busy) return;
+            _busy = true;
+            _primaryBtn.IsEnabled = false;
+            _undoBtn.IsEnabled = false;
+            _subtext.Text = "Restoring original settings...";
+            EmitTrayState(TrayVisualState.Tuning);
+
+            Task.Run(() =>
+            {
+                bool ok = _engine.RollbackSession();
+                var rb = _engine.LastRollbackReport;
+                var refreshed = _engine.ScanAndPlan(null, OperationMode.ComprehensiveTriage);
+                return new Tuple<bool, RollbackReport, EngineReport>(ok, rb, refreshed);
+            }).ContinueWith(t =>
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _busy = false;
+                    _primaryBtn.IsEnabled = true;
+                    _undoBtn.IsEnabled = true;
+                    if (t.Exception == null && t.Result != null)
+                    {
+                        bool ok = t.Result.Item1;
+                        var rb = t.Result.Item2;
+                        _lastReport = t.Result.Item3;
+                        RenderReport(_lastReport);
+                        if (!ok && rb != null)
+                        {
+                            _subtext.Text = "Rollback incomplete (" + rb.State + "): " + string.Join("; ", rb.Messages.Take(2));
+                            EmitTrayState(TrayVisualState.Attention);
+                        }
+                        else
+                        {
+                            EmitTrayState(MapReportToTrayState(_lastReport));
+                        }
+                    }
+                    else
+                    {
+                        EmitTrayState(TrayVisualState.Failed);
+                    }
+                }));
+            });
+        }
+
         void UpdatePrimaryButtonLabel()
         {
             if (_lastReport == null) return;
@@ -578,13 +624,19 @@ namespace Eve.Ui
             _subtext.Text = r.ConditionHeadline;
             UpdatePrimaryButtonLabel();
 
-            bool hasRollback = _engine.State.Sessions.Any(s => !s.RolledBack && s.Results.Any(x => x.Changes.Count > 0));
+            var activeSess = _engine.State.Sessions.LastOrDefault(s => !s.RolledBack && s.Outcome == "Completed");
+            var recoverySess = _engine.State.Sessions.LastOrDefault(s => !s.RolledBack && s.RollbackState == "RecoveryRequired");
+            bool hasRollback = activeSess != null || recoverySess != null;
             _undoBtn.Visibility = hasRollback ? Visibility.Visible : Visibility.Collapsed;
+            _undoBtn.Content = recoverySess != null ? "Retry Undo" : "Undo";
 
             double ramMb = Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024.0);
             string opText = r.Operation == OperationMode.ActiveInvestigation
                 ? "Investigation updated"
-                : (_engine.State.Sessions.Any(s => !s.RolledBack) ? "Changes applied" : "No changes applied");
+                : (recoverySess != null
+                    ? "Recovery required"
+                    : (activeSess != null ? "Changes applied (" + _engine.State.LastVerification + ")" : "No changes applied"));
+            if (!string.IsNullOrEmpty(_engine.StateLoadWarning)) opText = _engine.StateLoadWarning;
             _footerMeta.Text = string.Format("{0}\n{1:0.0} MB memory usage", opText, ramMb);
 
             _stageStack.Children.Clear();
@@ -1264,6 +1316,7 @@ namespace Eve.Ui
         {
             base.OnStartup(e);
             _engine = new TrueTunerEngine(new WindowsSystemProbe(), new WindowsSystemMutator());
+            try { _engine.ReconcileInterruptedSessions(); } catch { }
             _win = new EveChecklistWindow(_engine, UpdateTrayIcon);
 
             _tray = new Forms.NotifyIcon { Text = "EVE — Standby" };

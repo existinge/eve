@@ -47,10 +47,7 @@ namespace Eve.Core
             if (!dryRun) throw new InvalidOperationException("EVE LAB isolation: simulation/replay provider cannot modify the live OS.");
             return new RegistryChangeRecord { Hive = h.ToString(), SubKey = sk, ValueName = vn, NewValue = "<DELETED>" };
         }
-        public bool RollbackRegistry(RegistryChangeRecord c)
-        {
-            throw new InvalidOperationException("EVE LAB isolation: simulation/replay provider cannot modify the live OS.");
-        }
+        public string GetActivePowerPlanGuid() { return ""; }
         public bool SetPowerPlan(string guid, bool dryRun, out string error)
         {
             if (!dryRun) throw new InvalidOperationException("EVE LAB isolation: simulation/replay provider cannot modify the live OS.");
@@ -61,47 +58,137 @@ namespace Eve.Core
     public class TrueTunerEngine
     {
         readonly ISystemProbe _probe;
-        readonly ISystemMutator _mutator;
+        readonly ISystemMutator _rawMutator;          // The real (or simulated) mutator: used for recovery and capability checks
+        readonly JournalingMutator _journalMutator;   // Every rule mutation goes through the write-ahead journal
+        readonly RecoveryJournal _journal;
         readonly List<IOptimizationRule> _rules;
         readonly string _statePath;
+        readonly object _stateLock = new object();
         readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
 
+        public static Func<DateTime?> BootTimeProvider = DefaultBootTime;
+
         public EngineState State { get; private set; }
+        public RecoveryJournal Journal { get { return _journal; } }
         public ICortexAdvisor OptionalAdvisor { get; set; }
+        public string StateLoadWarning { get; private set; }
+        public string LastPersistenceError { get; private set; }
+        public RollbackReport LastRollbackReport { get; private set; }
 
         public TrueTunerEngine(ISystemProbe probe, ISystemMutator mutator, string statePath = null, List<IOptimizationRule> rules = null)
         {
             _probe = probe;
-            _mutator = mutator;
+            _rawMutator = mutator;
+            _journalMutator = new JournalingMutator(mutator);
             _rules = rules ?? RuleLibrary.CreateAll();
             _statePath = statePath ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"EVE\state.json");
+            string stateDir = Path.GetDirectoryName(_statePath) ?? "";
+            _journal = new RecoveryJournal(Path.Combine(stateDir, Path.GetFileNameWithoutExtension(_statePath) + "-journal"));
             LoadState();
+        }
+
+        static DateTime? DefaultBootTime()
+        {
+            try
+            {
+                using (var s = new System.Management.ManagementObjectSearcher("SELECT LastBootUpTime FROM Win32_OperatingSystem"))
+                foreach (System.Management.ManagementObject o in s.Get())
+                    return System.Management.ManagementDateTimeConverter.ToDateTime(o["LastBootUpTime"].ToString()).ToUniversalTime();
+            }
+            catch { }
+            return null;
+        }
+
+        static SystemCapabilities CloneCapabilities(SystemCapabilities c)
+        {
+            if (c == null) return null;
+            var js = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+            var copy = js.Deserialize<SystemCapabilities>(js.Serialize(c));
+            var flip = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in copy.DirectXFlipPreferences) flip[kv.Key] = kv.Value;
+            copy.DirectXFlipPreferences = flip;
+            return copy;
         }
 
         public void LoadState()
         {
-            try
+            lock (_stateLock)
             {
-                if (File.Exists(_statePath))
+                StateLoadWarning = "";
+                try
                 {
-                    var loaded = _json.Deserialize<EngineState>(File.ReadAllText(_statePath));
-                    if (loaded != null) { State = loaded; return; }
+                    if (File.Exists(_statePath) && new FileInfo(_statePath).Length == 0 && !File.Exists(_statePath + ".bak"))
+                    {
+                        State = new EngineState();       // empty placeholder file (nothing recorded yet)
+                        return;
+                    }
+                    bool usedBackup;
+                    string payload = DurableFile.ReadValidated(_statePath, out usedBackup);
+                    if (payload != null)
+                    {
+                        var loaded = _json.Deserialize<EngineState>(payload);
+                        if (loaded != null)
+                        {
+                            State = loaded;
+                            if (usedBackup) StateLoadWarning = "EVE's state file was damaged; the previous generation was restored.";
+                            return;
+                        }
+                    }
+                    else { State = new EngineState(); return; }
                 }
+                catch (PersistenceException)
+                {
+                    try
+                    {
+                        // Legacy, un-checksummed state files from earlier versions
+                        var legacy = _json.Deserialize<EngineState>(File.ReadAllText(_statePath));
+                        if (legacy != null) { State = legacy; StateLoadWarning = "State migrated from an older format."; return; }
+                    }
+                    catch { }
+                    QuarantineCorruptState();
+                }
+                catch { QuarantineCorruptState(); }
+                if (State == null) State = new EngineState();
             }
-            catch { }
-            State = new EngineState();
         }
 
-        public void SaveState()
+        void QuarantineCorruptState()
         {
-            if (_mutator.IsSimulationOnly) return; // Never pollute live state during read-only replay
+            string moved = "";
             try
             {
-                var dir = Path.GetDirectoryName(_statePath);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(_statePath, _json.Serialize(State));
+                moved = _statePath + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss");
+                File.Move(_statePath, moved);
             }
-            catch { }
+            catch { moved = ""; }
+            State = new EngineState();
+            StateLoadWarning = "EVE's state file was corrupt and was set aside" + (moved.Length > 0 ? " (" + Path.GetFileName(moved) + ")" : "") +
+                               ". Recovery journals are stored separately and are unaffected.";
+        }
+
+        // Atomic, checksummed write. Returns false (and records the reason) instead of failing silently.
+        public bool SaveState()
+        {
+            if (_rawMutator.IsSimulationOnly) return true; // Never pollute live state during read-only replay
+            lock (_stateLock)
+            {
+                try
+                {
+                    DurableFile.WriteChecksummed(_statePath, _json.Serialize(State));
+                    LastPersistenceError = "";
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    LastPersistenceError = ex.Message;
+                    return false;
+                }
+            }
+        }
+
+        public void SaveStateOrThrow()
+        {
+            if (!SaveState()) throw new PersistenceException("EVE could not persist its state, so no changes were made: " + LastPersistenceError);
         }
 
         public void ExcludeRule(string ruleId)
@@ -121,21 +208,8 @@ namespace Eve.Core
 
         public string ExportAnonymizedSnapshot(string filePath = null)
         {
-            var cap = _probe.Discover();
-            cap.MachineFingerprint = "ANONYMIZED";
-            cap.DiscoveredGameExes = cap.DiscoveredGameExes
-                .Where(p => !string.IsNullOrEmpty(p))
-                .Select(Path.GetFileName)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            var anonFlip = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var kv in cap.DirectXFlipPreferences)
-            {
-                string keyName = string.IsNullOrEmpty(kv.Key) ? "unknown" : Path.GetFileName(kv.Key);
-                if (string.IsNullOrEmpty(keyName)) keyName = kv.Key;
-                anonFlip[keyName] = kv.Value;
-            }
-            cap.DirectXFlipPreferences = anonFlip;
+            // Allowlist-based anonymization: builds a brand-new object, never mutates the live capability data.
+            var cap = DiagnosticPrivacy.Anonymize(_probe.Discover());
             string txt = _json.Serialize(cap);
             if (!string.IsNullOrEmpty(filePath)) File.WriteAllText(filePath, txt);
             return txt;
@@ -144,28 +218,14 @@ namespace Eve.Core
         // Portable read-only diagnostic bundle for unfamiliar computers (technically incapable of modifying host OS)
         public PortableDiagnosticBundle ExportPortableDiagnosticBundle(string filePath = null)
         {
-            var cap = _probe.Discover();
-            cap.MachineFingerprint = "ANONYMIZED";
-            cap.DiscoveredGameExes = cap.DiscoveredGameExes
-                .Where(p => !string.IsNullOrEmpty(p))
-                .Select(Path.GetFileName)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            var anonFlip = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var kv in cap.DirectXFlipPreferences)
-            {
-                string keyName = string.IsNullOrEmpty(kv.Key) ? "unknown" : Path.GetFileName(kv.Key);
-                if (string.IsNullOrEmpty(keyName)) keyName = kv.Key;
-                anonFlip[keyName] = kv.Value;
-            }
-            cap.DirectXFlipPreferences = anonFlip;
-            if (cap.ObsConfig != null) cap.ObsConfig.ProfileName = string.IsNullOrEmpty(cap.ObsConfig.ProfileName) ? "" : "ANONYMIZED_PROFILE";
+            var cap = DiagnosticPrivacy.Anonymize(_probe.Discover());
 
             var roEngine = new TrueTunerEngine(new SnapshotReplayProbe(cap), new ReadOnlySimulationMutator());
             var rep = roEngine.ScanAndPlan(null, OperationMode.ComprehensiveTriage);
 
             var bundle = new PortableDiagnosticBundle
             {
+                CapturedAtUtc = DateTime.UtcNow.Date,
                 AnonymizedCapabilities = cap,
                 Coverage = rep.Model.Stages.Where(s => s.Coverage != null).Select(s => s.Coverage).ToList(),
                 Observations = rep.Model.Hypotheses.Select(h => h.Title + ": " + h.Explanation).ToList(),
@@ -217,10 +277,12 @@ namespace Eve.Core
                 string.Equals(b.ProcessName, session.ProcessName, StringComparison.OrdinalIgnoreCase) && b.IsValidForComparison);
             if (prior != null)
             {
-                comparison = PresentMonWorkloadMonitor.CompareSessions(prior, session);
-                State.LastVerification = comparison.Verdict;
-                State.LastVerificationSummary = comparison.Summary;
-                State.LastVerifiedAtUtc = DateTime.UtcNow;
+                var between = State.Sessions.LastOrDefault(s => s.Outcome == "Completed" && !s.RolledBack && !s.DryRun &&
+                                                                s.TimestampUtc > prior.CapturedAtUtc && s.TimestampUtc < session.CapturedAtUtc);
+                comparison = PresentMonWorkloadMonitor.CompareSessions(prior, session, between != null ? between.SessionId : null);
+                // Workload evidence is stored separately: it must never overwrite configuration/restart verification state.
+                State.LastWorkloadVerdict = comparison.Verdict.ToString();
+                State.LastWorkloadSummary = comparison.Summary;
             }
             State.WorkloadBaselines.Add(session);
             if (State.WorkloadBaselines.Count > 20) State.WorkloadBaselines.RemoveAt(0);
@@ -242,8 +304,11 @@ namespace Eve.Core
                     model.Facts[kv.Key] = kv.Value;
             }
 
+            ResolvePendingRestart();
             model.Capabilities = _probe.Discover();
             EveCortex.PopulateFactGraph(model);
+            // Real captured workload evidence (never synthetic) is available to rules that require measurement
+            model.WorkloadSessions.AddRange(State.WorkloadBaselines.Where(w => w.IsValidForComparison));
             LastModel = model;
             var report = EvaluateModelStages(model, mode, onStageUpdate);
             sw.Stop();
@@ -560,7 +625,7 @@ namespace Eve.Core
             return DriftKind.None;
         }
 
-        public bool IsMutatorElevated { get { return _mutator.IsElevated; } }
+        public bool IsMutatorElevated { get { return _rawMutator.IsElevated; } }
         public void ReloadState() { LoadState(); }
 
         // --- PERSISTENT RECOMMENDATION DISMISSAL (ZERO UAC, MATERIAL-CHANGE REEVALUATION, SAFETY GUARDRAILS) ---
@@ -608,15 +673,20 @@ namespace Eve.Core
                 (p.SubItemId ?? "").Equals(subItemId, StringComparison.OrdinalIgnoreCase));
             if (!exists)
             {
-                State.IgnoredPreferences.Add(new IgnoredPreference
+                var pref = new IgnoredPreference
                 {
                     RuleId = ruleId,
                     SubItemId = subItemId,
                     Label = !string.IsNullOrEmpty(label) ? label : (string.IsNullOrEmpty(subItemId) ? ruleId : subItemId),
                     IgnoredAtUtc = DateTime.UtcNow,
                     ContextSnapshot = BuildContextSnapshot(ruleId, cap)
-                });
-                SaveState();
+                };
+                State.IgnoredPreferences.Add(pref);
+                if (!SaveState())
+                {
+                    State.IgnoredPreferences.Remove(pref);   // never claim a preference was stored when it was not
+                    return false;
+                }
             }
             return true;
         }
@@ -674,146 +744,391 @@ namespace Eve.Core
 
         public TuningSessionRecord ExecuteManifest(ExecutionManifest manifest)
         {
-            if (!manifest.DryRun && _mutator.IsSimulationOnly)
+            if (!manifest.DryRun && _rawMutator.IsSimulationOnly)
                 throw new InvalidOperationException("Cannot execute non-dry-run manifest against read-only simulation provider.");
 
             var liveReport = ScanAndPlan(null, OperationMode.TuneAndVerify);
             string err;
             if (!FixCompiler.VerifyIntegrity(manifest, liveReport.Model.Capabilities.MachineFingerprint, out err))
-                throw new InvalidOperationException("Manifest verification failed: " + err);
+                throw new ManifestRejectedException(err);
 
-            if (!manifest.DryRun) State.LastBaseline = _probe.CaptureBaseline();
-            var session = new TuningSessionRecord
+            if (!manifest.DryRun)
             {
-                SessionId = manifest.ManifestId,
-                TimestampUtc = DateTime.UtcNow,
-                MachineFingerprint = liveReport.Model.Capabilities.MachineFingerprint,
-                DryRun = manifest.DryRun
-            };
+                if (_journal.IsLockHeld())
+                    throw new SessionBusyException("Another EVE tuning or recovery session is currently active.");
 
-            var evalById = liveReport.Evaluations.ToDictionary(e => e.Meta.Id, StringComparer.OrdinalIgnoreCase);
-            foreach (var op in manifest.Operations.OrderBy(o => o.ExecutionOrder))
-            {
-                RuleEvaluation ev;
-                if (!evalById.TryGetValue(op.RuleId, out ev) || !ev.IsApplicable || ev.AlreadyOptimal || ev.ExcludedByUser || ev.SuppressedByReconciliation)
-                    continue;
-                var rule = _rules.FirstOrDefault(r => r.Meta.Id.Equals(op.RuleId, StringComparison.OrdinalIgnoreCase));
-                if (rule == null) continue;
-                if (op.SelectedSubItemIds != null && op.SelectedSubItemIds.Count > 0)
-                    liveReport.Model.AddFact("fix.subitems." + op.RuleId, "Manifest", string.Join("|", op.SelectedSubItemIds), "FixCompiler");
-                try
-                {
-                    var res = rule.Apply(liveReport.Model, _mutator, manifest.DryRun);
-                    session.Results.Add(res);
-                }
-                catch (Exception ex)
-                {
-                    session.Results.Add(new RuleExecutionResult { RuleId = op.RuleId, Success = false, DryRun = manifest.DryRun, Message = "Failed: " + ex.Message });
-                    if (!manifest.DryRun)
-                    {
-                        for (int ri = session.Results.Count - 1; ri >= 0; ri--)
-                            for (int ci = session.Results[ri].Changes.Count - 1; ci >= 0; ci--)
-                                try { _mutator.RollbackRegistry(session.Results[ri].Changes[ci]); } catch { }
-                        session.RolledBack = true;
-                        session.RolledBackAtUtc = DateTime.UtcNow;
-                        break;
-                    }
-                }
+                if (State.Sessions.Any(s => s.RollbackState == "RecoveryRequired"))
+                    throw new InvalidOperationException("A previous session requires recovery before starting a new tuning session.");
+
+                if (!FixCompiler.TryConsume(manifest, out err))
+                    throw new ManifestRejectedException(err);
+
+                // Ensure state location is writable before touching any OS configuration
+                SaveStateOrThrow();
             }
 
-            if (!manifest.DryRun && !session.RolledBack && session.Results.Any(r => r.Changes.Count > 0 || (r.Success && !r.Skipped)))
-            {
-                State.Sessions.Add(session);
-                bool needsRestart = session.Results.Any(r => r.Verification == VerificationOutcome.RestartRequired);
-                State.LastVerification = needsRestart ? VerificationOutcome.RestartRequired : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
-                State.LastVerificationSummary = needsRestart ? "Restart required to complete verification" : "Configuration verified";
-                State.LastVerifiedAtUtc = DateTime.UtcNow;
-                SaveState();
-            }
-            return session;
+            return ExecuteOperationsInternal(
+                manifest.ManifestId,
+                manifest.Operations,
+                manifest.DryRun,
+                liveReport,
+                null);
         }
 
-        // STAGE 9: Resolution (Transactional, Idempotent, DryRun-capable)
-        public TuningSessionRecord Tune(bool includeOptional = false, bool dryRun = false)
+        // STAGE 9: Resolution (Transactional, Write-Ahead Journaled, Idempotent, DryRun-capable)
+        public TuningSessionRecord Tune(bool includeOptional = false, bool dryRun = false, Dictionary<string, List<string>> subSelections = null)
         {
-            if (!dryRun && _mutator.IsSimulationOnly)
+            if (!dryRun && _rawMutator.IsSimulationOnly)
                 throw new InvalidOperationException("Cannot run non-dry-run Tune() against a read-only simulation provider.");
 
-            if (!dryRun) State.LastBaseline = _probe.CaptureBaseline();
-            var report = ScanAndPlan();
+            var report = ScanAndPlan(null, OperationMode.TuneAndVerify);
+            var eligibleIds = report.Evaluations
+                .Where(ev => ev.IsApplicable && !ev.AlreadyOptimal && !ev.ExcludedByUser && !ev.SuppressedByReconciliation &&
+                             ev.Meta.Class != InterventionClass.Guided &&
+                             (ev.Meta.Class != InterventionClass.Optional || includeOptional))
+                .Select(ev => ev.Meta.Id)
+                .ToList();
+
+            var manifest = FixCompiler.Compile(report, eligibleIds, dryRun, subSelections);
+            if (!dryRun)
+            {
+                if (_journal.IsLockHeld())
+                    throw new SessionBusyException("Another EVE tuning or recovery session is currently active.");
+                SaveStateOrThrow();
+            }
+
+            return ExecuteOperationsInternal(
+                manifest.ManifestId,
+                manifest.Operations,
+                dryRun,
+                report,
+                null);
+        }
+
+        TuningSessionRecord ExecuteOperationsInternal(
+            string sessionId,
+            List<CompiledFixItem> orderedOps,
+            bool dryRun,
+            EngineReport initialReport,
+            JournalSessionHandle existingHandle)
+        {
+            var beforeCap = CloneCapabilities(initialReport.Model.Capabilities);
             var session = new TuningSessionRecord
             {
-                SessionId = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6),
-                TimestampUtc = DateTime.UtcNow,
-                MachineFingerprint = report.Model.Capabilities.MachineFingerprint
+                SessionId = sessionId,
+                TimestampUtc = FixCompiler.UtcNow(),
+                MachineFingerprint = beforeCap.MachineFingerprint,
+                DryRun = dryRun,
+                RequestedRuleIds = orderedOps.Select(o => o.RuleId).ToList(),
+                PreInterventionSnapshot = beforeCap
             };
 
-            var appliedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var ev in report.Evaluations)
-            {
-                if (!ev.IsApplicable || ev.AlreadyOptimal || ev.ExcludedByUser || ev.SuppressedByReconciliation) continue;
-                if (ev.Meta.Class == InterventionClass.Guided) continue;
-                if (ev.Meta.Class == InterventionClass.Optional && !includeOptional) continue;
-                if (ev.Meta.ConflictsWith != null && ev.Meta.ConflictsWith.Any(c => appliedIds.Contains(c))) continue;
+            if (!dryRun) State.LastBaseline = _probe.CaptureBaseline();
 
-                var rule = _rules.First(r => r.Meta.Id == ev.Meta.Id);
-                try
+            JournalSessionHandle jh = null;
+            bool ownsHandle = false;
+            try
+            {
+                if (!dryRun)
                 {
-                    var res = rule.Apply(report.Model, _mutator, dryRun);
-                    session.Results.Add(res);
-                    if (res.Success && !res.Skipped) appliedIds.Add(ev.Meta.Id);
+                    jh = existingHandle ?? _journal.BeginSession(sessionId, HostIdentity.UserSid);
+                    ownsHandle = existingHandle == null;
+                    _journalMutator.Active = jh;
                 }
-                catch (Exception ex)
+
+                ISystemMutator activeMutator = dryRun ? (ISystemMutator)_rawMutator : _journalMutator;
+                EngineReport curReport = initialReport;
+                var evalById = curReport.Evaluations.ToDictionary(e => e.Meta.Id, StringComparer.OrdinalIgnoreCase);
+                ExecutionGroupKind? lastGroup = null;
+                bool aborted = false;
+
+                foreach (var op in orderedOps.OrderBy(o => o.ExecutionOrder))
                 {
-                    session.Results.Add(new RuleExecutionResult { RuleId = ev.Meta.Id, Success = false, DryRun = dryRun, Message = "Failed: " + ex.Message });
-                    // Transactional safety: if an unexpected error occurs mid-session, roll back prior writes in this session
-                    if (!dryRun)
+                    // Revalidate between batch phase and isolated phase so state/prerequisites stay current
+                    if (lastGroup.HasValue && lastGroup.Value != op.Group && !dryRun)
                     {
-                        for (int ri = session.Results.Count - 1; ri >= 0; ri--)
-                            for (int ci = session.Results[ri].Changes.Count - 1; ci >= 0; ci--)
-                                try { _mutator.RollbackRegistry(session.Results[ri].Changes[ci]); } catch { }
-                        session.RolledBack = true;
-                        session.RolledBackAtUtc = DateTime.UtcNow;
+                        curReport = ScanAndPlan(null, OperationMode.TuneAndVerify);
+                        evalById = curReport.Evaluations.ToDictionary(e => e.Meta.Id, StringComparer.OrdinalIgnoreCase);
+                    }
+                    lastGroup = op.Group;
+
+                    RuleEvaluation ev;
+                    if (!evalById.TryGetValue(op.RuleId, out ev) || !ev.IsApplicable || ev.AlreadyOptimal || ev.ExcludedByUser || ev.SuppressedByReconciliation)
+                    {
+                        session.Results.Add(new RuleExecutionResult { RuleId = op.RuleId, Success = true, Skipped = true, DryRun = dryRun, Message = "No longer applicable or already optimal on revalidation." });
+                        continue;
+                    }
+
+                    var rule = _rules.FirstOrDefault(r => r.Meta.Id.Equals(op.RuleId, StringComparison.OrdinalIgnoreCase));
+                    if (rule == null) continue;
+
+                    if (rule.Meta.SupportsSubSelection || op.HasExplicitSelection || (op.SelectedSubItemIds != null && op.SelectedSubItemIds.Count > 0))
+                    {
+                        curReport.Model.AddFact("fix.subitems.explicit." + op.RuleId, "Manifest", "true", "FixCompiler");
+                        curReport.Model.AddFact("fix.subitems." + op.RuleId, "Manifest", string.Join("|", op.SelectedSubItemIds ?? new List<string>()), "FixCompiler");
+                    }
+
+                    _journalMutator.CurrentRuleId = op.RuleId;
+                    RuleExecutionResult res = null;
+                    try
+                    {
+                        res = rule.Apply(curReport.Model, activeMutator, dryRun);
+                        if (res == null)
+                            res = new RuleExecutionResult { RuleId = op.RuleId, Success = false, DryRun = dryRun, Message = "Rule returned null result." };
+                        session.Results.Add(res);
+                    }
+                    catch (Exception ex)
+                    {
+                        res = new RuleExecutionResult { RuleId = op.RuleId, Success = false, DryRun = dryRun, Message = "Failed: " + ex.Message };
+                        session.Results.Add(res);
+                    }
+
+                    // Rollback BOTH on thrown exceptions AND on returned Success == false!
+                    if (!res.Success)
+                    {
+                        aborted = true;
+                        session.Outcome = "Failed";
+                        session.FailureReason = res.Message;
+                        if (!dryRun && jh != null)
+                        {
+                            var rb = JournalRollback.Run(jh, _rawMutator);
+                            LastRollbackReport = rb;
+                            session.RolledBack = rb.FullyRestored;
+                            session.RollbackState = rb.State;
+                            session.RolledBackAtUtc = DateTime.UtcNow;
+                        }
                         break;
                     }
                 }
+
+                // Backfill exact Changes from durable journal entries so mid-rule partial writes are never lost
+                if (!dryRun && jh != null)
+                {
+                    foreach (var r in session.Results)
+                    {
+                        if (r.Changes == null) r.Changes = new List<RegistryChangeRecord>();
+                        if (r.Changes.Count == 0)
+                        {
+                            foreach (var je in jh.Session.Entries.Where(x => x.RuleId.Equals(r.RuleId, StringComparison.OrdinalIgnoreCase) && x.OpKind == "Registry"))
+                            {
+                                r.Changes.Add(new RegistryChangeRecord
+                                {
+                                    Hive = je.Hive, SubKey = je.SubKey, ValueName = je.ValueName,
+                                    ExistedBefore = je.ExistedBefore, OriginalValueType = je.OriginalKind, OriginalValue = je.OriginalEncoded,
+                                    NewValueType = je.NewKind, NewValue = je.NewEncoded, View = je.View
+                                });
+                            }
+                        }
+                    }
+                }
+
+                if (!aborted)
+                {
+                    session.Outcome = dryRun ? "DryRun" : "Completed";
+                    if (!dryRun && jh != null) jh.SetState("Completed");
+                }
+            }
+            finally
+            {
+                _journalMutator.CurrentRuleId = null;
+                _journalMutator.Active = null;
+                if (ownsHandle && jh != null) jh.Dispose();
             }
 
-            if (!dryRun && session.Results.Any(r => r.Changes.Count > 0 || (r.Success && !r.Skipped)))
+            if (!dryRun && (session.Results.Any(r => r.Changes.Count > 0 || !r.Success || (r.Success && !r.Skipped)) || !string.IsNullOrEmpty(session.RollbackState)))
             {
                 State.Sessions.Add(session);
-                bool needsRestart = session.Results.Any(r => r.Verification == VerificationOutcome.RestartRequired);
-                State.LastVerification = needsRestart ? VerificationOutcome.RestartRequired : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
-                State.LastVerificationSummary = needsRestart ? "Restart required to complete verification" : "Configuration verified";
-                State.LastVerifiedAtUtc = DateTime.UtcNow;
-                SaveState();
+                if (session.Outcome == "Completed")
+                {
+                    var vRep = VerifySessionInternal(session, beforeCap);
+                    session.Verification = vRep;
+                    State.LastVerification = vRep.Overall;
+                    State.LastVerificationSummary = vRep.Summary;
+                    State.LastVerifiedAtUtc = DateTime.UtcNow;
+                    if (vRep.Overall == VerificationOutcome.RestartRequired)
+                        State.PendingRestartSessionId = session.SessionId;
+                }
+                else
+                {
+                    State.LastVerification = VerificationOutcome.NotRun;
+                    State.LastVerificationSummary = session.RolledBack
+                        ? "Changes failed and were rolled back."
+                        : "Session failed — recovery may be required.";
+                }
+
+                if (!SaveState())
+                    session.PersistenceWarning = "Changes were logged in the recovery journal, but state.json could not be updated: " + LastPersistenceError;
             }
             return session;
         }
 
         public VerificationOutcome Verify()
         {
-            var after = _probe.Discover();
-            var last = State.Sessions.LastOrDefault(s => !s.RolledBack);
+            return VerifyDetailed().Overall;
+        }
+
+        public SessionVerificationReport VerifyDetailed()
+        {
+            var last = State.Sessions.LastOrDefault(s => !s.RolledBack && s.Outcome == "Completed");
             if (last == null)
             {
-                State.LastVerification = VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
-                State.LastVerificationSummary = "Configuration verified (no active tuning session)";
-                State.LastVerifiedAtUtc = DateTime.UtcNow;
+                State.LastVerification = VerificationOutcome.NotRun;
+                State.LastVerificationSummary = "No active tuning session to verify.";
                 SaveState();
-                return State.LastVerification;
+                return new SessionVerificationReport { Overall = VerificationOutcome.NotRun, Summary = State.LastVerificationSummary };
             }
-            bool allOk = true;
-            foreach (var r in last.Results.Where(x => x.Success && !x.Skipped))
-            {
-                var rule = _rules.FirstOrDefault(x => x.Meta.Id == r.RuleId);
-                if (rule != null && rule.Verify(after, after) == VerificationOutcome.InsufficientEvidence) allOk = false;
-            }
-            State.LastVerification = allOk ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.InsufficientEvidence;
-            State.LastVerificationSummary = allOk ? "Configuration verified" : "Some changes could not be verified";
+
+            var vRep = VerifySessionInternal(last, last.PreInterventionSnapshot);
+            last.Verification = vRep;
+            State.LastVerification = vRep.Overall;
+            State.LastVerificationSummary = vRep.Summary;
             State.LastVerifiedAtUtc = DateTime.UtcNow;
             SaveState();
-            return State.LastVerification;
+            return vRep;
+        }
+
+        SessionVerificationReport VerifySessionInternal(TuningSessionRecord session, SystemCapabilities beforeCap)
+        {
+            var after = _probe.Discover();
+            var rep = new SessionVerificationReport
+            {
+                SessionId = session.SessionId,
+                BeforeEvidenceAvailable = beforeCap != null,
+                PerformanceMeasured = false
+            };
+
+            bool restartedSinceSession = false;
+            var boot = BootTimeProvider();
+            if (boot.HasValue && boot.Value > session.TimestampUtc)
+                restartedSinceSession = true;
+
+            var requested = (session.RequestedRuleIds != null && session.RequestedRuleIds.Count > 0)
+                ? session.RequestedRuleIds
+                : session.Results.Select(r => r.RuleId).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+            foreach (string rid in requested)
+            {
+                var r = session.Results.LastOrDefault(x => x.RuleId.Equals(rid, StringComparison.OrdinalIgnoreCase));
+                if (r == null)
+                {
+                    rep.Operations.Add(new OperationVerification { RuleId = rid, Verdict = OperationVerdict.NotAttempted, Detail = "Operation was not reached." });
+                    continue;
+                }
+                if (!r.Success)
+                {
+                    rep.Operations.Add(new OperationVerification { RuleId = rid, Verdict = OperationVerdict.Failed, Detail = r.Message });
+                    continue;
+                }
+                if (r.Skipped || r.DryRun)
+                {
+                    rep.Operations.Add(new OperationVerification { RuleId = rid, Verdict = OperationVerdict.Skipped, Detail = r.Message });
+                    continue;
+                }
+
+                // Preserve RestartRequired until an actual OS reboot has happened OR live probe already reflects post-reboot value
+                bool requiresRestart = r.Verification == VerificationOutcome.RestartRequired;
+                var rule = _rules.FirstOrDefault(x => x.Meta.Id.Equals(rid, StringComparison.OrdinalIgnoreCase));
+                if (rule == null)
+                {
+                    rep.Operations.Add(new OperationVerification { RuleId = rid, Verdict = OperationVerdict.Unverified, Detail = "Rule not found for post-verification." });
+                    continue;
+                }
+
+                OperationVerification ov;
+                if (rule is IScopedVerification)
+                {
+                    ov = ((IScopedVerification)rule).VerifyScoped(beforeCap, after, r);
+                }
+                else
+                {
+                    var rv = rule.Verify(beforeCap ?? after, after);
+                    if (rv == VerificationOutcome.RestartRequired || (requiresRestart && !restartedSinceSession && rv == VerificationOutcome.ConfigVerifiedPerformanceUnmeasured))
+                        ov = new OperationVerification { RuleId = rid, Verdict = requiresRestart && !restartedSinceSession ? OperationVerdict.RestartRequired : OperationVerdict.RestartRequired, Detail = "Restart Windows to confirm effect." };
+                    else if (rv == VerificationOutcome.InsufficientEvidence || rv == VerificationOutcome.ConfigurationFailed)
+                        ov = new OperationVerification { RuleId = rid, Verdict = OperationVerdict.Failed, Detail = "Post-change readback did not match the requested state." };
+                    else
+                        ov = new OperationVerification { RuleId = rid, Verdict = OperationVerdict.Verified, Detail = "Configuration verified (performance improvement not measured)." };
+                }
+
+                if (requiresRestart && !restartedSinceSession && ov.Verdict == OperationVerdict.Verified)
+                {
+                    ov.Verdict = OperationVerdict.RestartRequired;
+                    ov.Detail = "Configuration written; restart Windows to complete verification.";
+                }
+                rep.Operations.Add(ov);
+            }
+
+            if (rep.Operations.Any(o => o.Verdict == OperationVerdict.Failed))
+            {
+                bool anyOk = rep.Operations.Any(o => o.Verdict == OperationVerdict.Verified || o.Verdict == OperationVerdict.RestartRequired);
+                rep.Overall = anyOk ? VerificationOutcome.PartiallyVerified : VerificationOutcome.ConfigurationFailed;
+                rep.Summary = "Some requested configurations failed verification.";
+            }
+            else if (rep.Operations.Any(o => o.Verdict == OperationVerdict.NotAttempted || o.Verdict == OperationVerdict.Unverified))
+            {
+                rep.Overall = VerificationOutcome.PartiallyVerified;
+                rep.Summary = "Session only partially verified.";
+            }
+            else if (rep.Operations.Any(o => o.Verdict == OperationVerdict.RestartRequired))
+            {
+                rep.Overall = VerificationOutcome.RestartRequired;
+                rep.Summary = "Restart required to complete verification.";
+            }
+            else if (rep.Operations.All(o => o.Verdict == OperationVerdict.Skipped))
+            {
+                rep.Overall = VerificationOutcome.NotRun;
+                rep.Summary = "No changes were applied.";
+            }
+            else
+            {
+                rep.Overall = VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+                rep.Summary = "Configuration verified (performance unmeasured).";
+            }
+            return rep;
+        }
+
+        void ResolvePendingRestart()
+        {
+            if (string.IsNullOrEmpty(State.PendingRestartSessionId)) return;
+            var sess = State.Sessions.FirstOrDefault(s => s.SessionId == State.PendingRestartSessionId && !s.RolledBack);
+            if (sess == null) { State.PendingRestartSessionId = ""; return; }
+            var boot = BootTimeProvider();
+            if (boot.HasValue && boot.Value > sess.TimestampUtc)
+            {
+                State.PendingRestartSessionId = "";
+                Verify();
+            }
+        }
+
+        public string ReconcileInterruptedSessions()
+        {
+            if (_rawMutator.IsSimulationOnly) return "";
+            if (_journal.IsLockHeld()) return "Recovery skipped: another worker is active.";
+            int fixedCount = 0;
+            foreach (string sid in _journal.ListSessionIds())
+            {
+                JournalSession js;
+                try { js = _journal.Load(sid); }
+                catch { continue; }
+                if (js.State == "Open" || js.State == "RecoveryRequired")
+                {
+                    using (var jh = _journal.OpenForRecovery(sid))
+                    {
+                        var rb = JournalRollback.Run(jh, _rawMutator);
+                        LastRollbackReport = rb;
+                        var stSess = State.Sessions.FirstOrDefault(s => s.SessionId == sid);
+                        if (stSess != null)
+                        {
+                            stSess.RolledBack = rb.FullyRestored;
+                            stSess.RollbackState = rb.State;
+                            stSess.RolledBackAtUtc = DateTime.UtcNow;
+                        }
+                        fixedCount++;
+                    }
+                }
+            }
+            if (fixedCount > 0) SaveState();
+            return fixedCount > 0 ? ("Reconciled " + fixedCount + " interrupted session(s).") : "";
         }
 
         public bool RollbackSession(string sessionId = null)
@@ -823,17 +1138,26 @@ namespace Eve.Core
                 : State.Sessions.FirstOrDefault(s => s.SessionId == sessionId && !s.RolledBack);
             if (session == null) return false;
 
-            bool allOk = true;
-            for (int i = session.Results.Count - 1; i >= 0; i--)
-                for (int j = session.Results[i].Changes.Count - 1; j >= 0; j--)
-                    if (!_mutator.RollbackRegistry(session.Results[i].Changes[j])) allOk = false;
-
-            session.RolledBack = true;
-            session.RolledBackAtUtc = DateTime.UtcNow;
-            State.LastVerification = VerificationOutcome.NotRun;
-            State.LastVerificationSummary = "Session rolled back";
-            SaveState();
-            return allOk;
+            using (var jh = _journal.OpenForRecovery(session.SessionId))
+            {
+                var rb = JournalRollback.Run(jh, _rawMutator);
+                LastRollbackReport = rb;
+                session.RolledBack = rb.FullyRestored;
+                session.RollbackState = rb.State;
+                session.RolledBackAtUtc = DateTime.UtcNow;
+                if (rb.FullyRestored)
+                {
+                    if (State.PendingRestartSessionId == session.SessionId) State.PendingRestartSessionId = "";
+                    State.LastVerification = VerificationOutcome.NotRun;
+                    State.LastVerificationSummary = "Session rolled back and verified";
+                }
+                else
+                {
+                    State.LastVerificationSummary = "Rollback incomplete (" + rb.State + ")";
+                }
+                SaveState();
+                return rb.FullyRestored;
+            }
         }
 
         public string ExportPortableProfile(string filePath = null)

@@ -24,27 +24,35 @@ namespace Eve.Cli
                 {
                     if (args.Length < 2) { Console.Error.WriteLine("Missing manifest path."); return 2; }
                     string mfPath = args[1];
-                    string resPath = "";
-                    for (int i = 2; i < args.Length - 1; i++)
-                        if (args[i].Equals("--result", StringComparison.OrdinalIgnoreCase)) resPath = args[i + 1];
+                    string loadErr;
+                    var mf = FixCompiler.LoadManifestForWorker(mfPath, out loadErr);
+                    if (mf == null)
+                    {
+                        Console.Error.WriteLine("Manifest rejected: " + loadErr);
+                        return 2;
+                    }
 
-                    var outRes = new ElevatedExecutionResult();
+                    var outRes = new ElevatedExecutionResult
+                    {
+                        ManifestId = mf.ManifestId,
+                        UsedElevation = engine.IsMutatorElevated
+                    };
                     try
                     {
-                        var mf = FixCompiler.LoadManifest(mfPath);
-                        outRes.ManifestId = mf.ManifestId;
                         outRes.Session = engine.ExecuteManifest(mf);
-                        outRes.PostVerification = mf.DryRun ? VerificationOutcome.NotRun : engine.Verify();
-                        outRes.Completed = true;
-                        outRes.UsedElevation = engine.IsMutatorElevated;
+                        outRes.Verification = outRes.Session != null ? outRes.Session.Verification : null;
+                        outRes.PostVerification = outRes.Verification != null ? outRes.Verification.Overall : VerificationOutcome.NotRun;
+                        outRes.RollbackState = outRes.Session != null ? outRes.Session.RollbackState : "";
+                        outRes.Completed = outRes.Session != null && (outRes.Session.Outcome == "Completed" || outRes.Session.Outcome == "DryRun");
+                        if (!outRes.Completed && outRes.Session != null)
+                            outRes.ErrorMessage = outRes.Session.FailureReason;
                     }
                     catch (Exception ex)
                     {
                         outRes.Completed = false;
                         outRes.ErrorMessage = ex.Message;
                     }
-                    if (!string.IsNullOrEmpty(resPath))
-                        File.WriteAllText(resPath, js.Serialize(outRes));
+                    FixCompiler.WriteWorkerResult(mf.ManifestId, outRes);
                     return outRes.Completed ? 0 : 1;
                 }
                 case "scan":
@@ -136,15 +144,27 @@ namespace Eve.Cli
                 }
                 case "verify":
                 {
-                    var outcome = engine.Verify();
-                    Console.WriteLine("Verification: " + outcome + " — " + engine.State.LastVerificationSummary);
+                    var rep = engine.VerifyDetailed();
+                    if (jsonOut) { Console.WriteLine(js.Serialize(rep)); return 0; }
+                    Console.WriteLine("Verification: " + rep.Overall + " — " + rep.Summary);
+                    foreach (var op in rep.Operations)
+                        Console.WriteLine("  [" + op.Verdict + "] " + op.RuleId + ": " + op.Detail);
                     return 0;
                 }
                 case "rollback":
                 {
                     string sid = args.Length > 1 && !args[1].StartsWith("-") ? args[1] : null;
                     bool ok = engine.RollbackSession(sid);
-                    Console.WriteLine(ok ? "Rollback completed successfully." : "No active session to roll back or rollback failed.");
+                    var rb = engine.LastRollbackReport;
+                    if (rb != null)
+                    {
+                        Console.WriteLine("Rollback [" + rb.State + "]: " + rb.Restored + " restored, " + rb.Conflicts + " conflict(s), " + rb.Failed + " failed.");
+                        foreach (var m in rb.Messages) Console.WriteLine("  ! " + m);
+                    }
+                    else
+                    {
+                        Console.WriteLine(ok ? "Rollback completed successfully." : "No active session to roll back.");
+                    }
                     return ok ? 0 : 1;
                 }
                 case "diagnose":

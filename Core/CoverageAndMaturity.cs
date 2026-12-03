@@ -369,7 +369,7 @@ namespace Eve.Core
                             RequiredMeasurements = "HKCU UserGpuPreferences registry",
                             ResolutionPathway = "Automatic reversible HKCU per-game Flip-Model preference",
                             SupportedEnvironments = "Windows 10/11",
-                            CoveredByRuleIds = new[] { "app.dx_flip_model" },
+                            CoveredByRuleIds = new[] { "gfx.directx_flip_model" },
                             Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = true, PerformanceValidated = false }
                         },
                         new ExpectedCapability

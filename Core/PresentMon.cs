@@ -4,11 +4,18 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 
 namespace Eve.Core
 {
     public class PresentMonWorkloadMonitor : IWorkloadMonitor
     {
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")]
+        static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
         public string BinaryPath { get; private set; }
         public bool IsAvailable { get { return !string.IsNullOrEmpty(BinaryPath) && File.Exists(BinaryPath); } }
 
@@ -34,7 +41,6 @@ namespace Eve.Core
             foreach (string c in candidates)
                 if (File.Exists(c)) return c;
 
-            // Search PATH
             string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
             foreach (string dir in pathEnv.Split(Path.PathSeparator))
             {
@@ -49,6 +55,35 @@ namespace Eve.Core
                 }
                 catch { }
             }
+            return null;
+        }
+
+        static string TryGetProcessWindowResolution(string processName)
+        {
+            if (string.IsNullOrWhiteSpace(processName)) return null;
+            string stem = Path.GetFileNameWithoutExtension(processName);
+            try
+            {
+                foreach (var p in Process.GetProcessesByName(stem))
+                {
+                    try
+                    {
+                        if (p.MainWindowHandle != IntPtr.Zero)
+                        {
+                            RECT r;
+                            if (GetClientRect(p.MainWindowHandle, out r))
+                            {
+                                int w = r.Right - r.Left;
+                                int h = r.Bottom - r.Top;
+                                if (w >= 640 && h >= 480) return w + "x" + h;
+                            }
+                        }
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+            catch { }
             return null;
         }
 
@@ -69,6 +104,7 @@ namespace Eve.Core
             if (durationSeconds < 3) durationSeconds = 3;
             if (durationSeconds > 120) durationSeconds = 120;
 
+            string measuredWinRes = TryGetProcessWindowResolution(processName);
             string tempCsv = Path.Combine(Path.GetTempPath(), "eve_pm_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".csv");
             try
             {
@@ -102,7 +138,7 @@ namespace Eve.Core
                 }
 
                 string csv = File.ReadAllText(tempCsv);
-                var session = AnalyzePresentMonCsv(csv, processName, context, qualityContext);
+                var session = AnalyzePresentMonCsv(csv, processName, context, qualityContext, measuredWinRes);
                 session.DataSource = "PresentMon (" + Path.GetFileName(BinaryPath) + ")";
                 return session;
             }
@@ -117,8 +153,34 @@ namespace Eve.Core
             }
         }
 
+        // RFC-4180 CSV parser supporting quoted fields containing commas
+        public static string[] ParseCsvLine(string line)
+        {
+            var cols = new List<string>();
+            if (line == null) return cols.ToArray();
+            var sb = new System.Text.StringBuilder();
+            bool inQuotes = false;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (c == '"')
+                {
+                    if (inQuotes && i + 1 < line.Length && line[i + 1] == '"') { sb.Append('"'); i++; }
+                    else inQuotes = !inQuotes;
+                }
+                else if (c == ',' && !inQuotes)
+                {
+                    cols.Add(sb.ToString());
+                    sb.Length = 0;
+                }
+                else sb.Append(c);
+            }
+            cols.Add(sb.ToString());
+            return cols.ToArray();
+        }
+
         // Supports PresentMon v1 (MsBetweenPresents) and v2 (FrameTime / GPUBusy / MsGPUBusy) CSV schemas.
-        public static WorkloadCaptureSession AnalyzePresentMonCsv(string csvText, string processName, SystemCapabilities context, string qualityContext)
+        public static WorkloadCaptureSession AnalyzePresentMonCsv(string csvText, string processName, SystemCapabilities context, string qualityContext, string measuredWindowResolution = null)
         {
             var session = new WorkloadCaptureSession
             {
@@ -128,16 +190,28 @@ namespace Eve.Core
                 CapturedAtUtc = DateTime.UtcNow
             };
 
+            if (!string.IsNullOrEmpty(measuredWindowResolution))
+            {
+                session.Resolution = measuredWindowResolution;
+                session.ResolutionSource = "ProcessWindowClientRect";
+            }
+
             if (context != null)
             {
+                session.DisplayCount = context.Displays.Count;
                 var prim = context.Displays.FirstOrDefault(d => d.IsPrimary) ?? context.Displays.FirstOrDefault();
                 if (prim != null)
                 {
-                    session.Resolution = prim.Width + "x" + prim.Height;
+                    if (session.Resolution == "Unknown")
+                    {
+                        session.Resolution = prim.Width + "x" + prim.Height;
+                        session.ResolutionSource = "PrimaryDisplayFallback (render resolution not directly verified)";
+                    }
                     session.RefreshHz = prim.RefreshHz;
                 }
                 if (context.PrimaryGpu != null)
                 {
+                    session.GpuDriverVersion = context.PrimaryGpu.DriverVersion ?? "";
                     session.AvgGpuTempC = context.PrimaryGpu.TempC;
                     session.AvgGpuPowerW = context.PrimaryGpu.PowerDrawW;
                     session.AvgGpuUtilPct = context.PrimaryGpu.UtilPct;
@@ -160,7 +234,7 @@ namespace Eve.Core
                 return session;
             }
 
-            string[] headers = lines[0].Split(',').Select(h => h.Trim()).ToArray();
+            string[] headers = ParseCsvLine(lines[0]).Select(h => h.Trim()).ToArray();
             int idxFrameTime = FindCol(headers, "MsBetweenPresents", "FrameTime");
             int idxTimeSec = FindCol(headers, "TimeInSeconds", "CPUStartTime");
             int idxGpuBusy = FindCol(headers, "MsGPUBusy", "GPUBusy");
@@ -175,11 +249,12 @@ namespace Eve.Core
 
             var frameTimes = new List<double>();
             var gpuBusyTimes = new List<double>();
+            var timeStamps = new List<double>();
             double firstTime = -1, lastTime = -1;
 
             for (int i = 1; i < lines.Length; i++)
             {
-                string[] cols = lines[i].Split(',');
+                string[] cols = ParseCsvLine(lines[i]);
                 if (cols.Length <= idxFrameTime) continue;
                 if (idxApp >= 0 && !string.IsNullOrEmpty(processName) && processName != "Any")
                 {
@@ -201,6 +276,7 @@ namespace Eve.Core
                     {
                         if (firstTime < 0) firstTime = t;
                         lastTime = t;
+                        timeStamps.Add(t - firstTime);
                     }
                 }
 
@@ -227,6 +303,21 @@ namespace Eve.Core
             double avgFt = frameTimes.Average();
             session.AvgFrameTimeMs = Math.Round(avgFt, 3);
             session.AvgFps = Math.Round(1000.0 / avgFt, 1);
+
+            // Compute 1-second FPS block means (for autocorrelation-robust Welch t comparisons)
+            if (timeStamps.Count == frameTimes.Count)
+            {
+                var blockBuckets = new Dictionary<int, List<double>>();
+                for (int i = 0; i < frameTimes.Count; i++)
+                {
+                    int secIdx = (int)Math.Floor(timeStamps[i]);
+                    List<double> b;
+                    if (!blockBuckets.TryGetValue(secIdx, out b)) { b = new List<double>(); blockBuckets[secIdx] = b; }
+                    b.Add(frameTimes[i]);
+                }
+                foreach (var kv in blockBuckets.OrderBy(k => k.Key))
+                    if (kv.Value.Count >= 5) session.BlockMeanFps.Add(Math.Round(1000.0 / kv.Value.Average(), 2));
+            }
 
             // Standard deviation & stall counts
             double variance = frameTimes.Select(x => (x - avgFt) * (x - avgFt)).Average();
@@ -256,9 +347,10 @@ namespace Eve.Core
                 session.GpuBoundPct = Math.Round(Math.Min(100.0, (avgGb / avgFt) * 100.0), 1);
             }
 
-            // Confounding-factor detection
-            if (session.SampleCount < 300 || session.DurationSeconds < 10.0)
-                session.ConfoundingFactors.Add(string.Format("InsufficientSamples ({0} frames / {1:0.0}s — minimum 300 frames & 10s recommended)", session.SampleCount, session.DurationSeconds));
+            // Preliminary / confounding-factor rigor
+            session.Low01PctPreliminary = session.SampleCount < 3000;
+            if (session.SampleCount < 600 || session.DurationSeconds < 10.0)
+                session.ConfoundingFactors.Add(string.Format("InsufficientSamples ({0} frames / {1:0.0}s — minimum 600 frames & 10s required)", session.SampleCount, session.DurationSeconds));
 
             // Shader compilation heuristic: front-loaded severe stalls in first 15% of session
             int earlyCount = Math.Max(1, (int)(frameTimes.Count * 0.15));
@@ -272,16 +364,20 @@ namespace Eve.Core
             if (session.FrameTimeStdDevMs > session.AvgFrameTimeMs * 0.65)
                 session.ConfoundingFactors.Add("HighFrameTimeVariance (scene/menu transitions or instability may skew comparison)");
 
-            session.IsValidForComparison = session.SampleCount >= 300 && session.DurationSeconds >= 10.0 && !session.ConfoundingFactors.Any(c => c.StartsWith("ShaderCompilationLikely"));
+            session.IsValidForComparison = session.SampleCount >= 600 && session.DurationSeconds >= 10.0 && !session.ConfoundingFactors.Any(c => c.StartsWith("ShaderCompilationLikely"));
             return session;
         }
 
-        public static WorkloadComparison CompareSessions(WorkloadCaptureSession baseline, WorkloadCaptureSession followup)
+        public static WorkloadComparison CompareSessions(WorkloadCaptureSession baseline, WorkloadCaptureSession followup, string interveningSessionId = null)
         {
             var cmp = new WorkloadComparison
             {
                 BaselineSessionId = baseline != null ? baseline.SessionId : "",
-                FollowUpSessionId = followup != null ? followup.SessionId : ""
+                FollowUpSessionId = followup != null ? followup.SessionId : "",
+                AttributableToEve = false,
+                AttributionNote = string.IsNullOrEmpty(interveningSessionId)
+                    ? "No EVE tuning session ran between these captures; any difference reflects gameplay or system variance."
+                    : "Observed difference between two gameplay sessions with EVE tuning (" + interveningSessionId + ") in between; uncontrolled map/match variance prevents proving EVE alone caused the delta."
             };
 
             if (baseline == null || followup == null)
@@ -294,9 +390,12 @@ namespace Eve.Core
             if (!string.Equals(baseline.ProcessName, followup.ProcessName, StringComparison.OrdinalIgnoreCase))
                 cmp.IncomparabilityReasons.Add("Different applications (" + baseline.ProcessName + " vs " + followup.ProcessName + ")");
             if (!string.Equals(baseline.Resolution, followup.Resolution, StringComparison.OrdinalIgnoreCase))
-                cmp.IncomparabilityReasons.Add("Different rendering resolutions (" + baseline.Resolution + " vs " + followup.Resolution + ")");
+                cmp.IncomparabilityReasons.Add("Different resolutions (" + baseline.Resolution + " vs " + followup.Resolution + ")");
             if (!string.Equals(baseline.QualityContext, followup.QualityContext, StringComparison.OrdinalIgnoreCase))
-                cmp.IncomparabilityReasons.Add("Different graphics quality contexts (" + baseline.QualityContext + " vs " + followup.QualityContext + ")");
+                cmp.IncomparabilityReasons.Add("Different quality labels (" + baseline.QualityContext + " vs " + followup.QualityContext + ")");
+            if (!string.IsNullOrEmpty(baseline.GpuDriverVersion) && !string.IsNullOrEmpty(followup.GpuDriverVersion) &&
+                !string.Equals(baseline.GpuDriverVersion, followup.GpuDriverVersion, StringComparison.OrdinalIgnoreCase))
+                cmp.IncomparabilityReasons.Add("GPU driver version changed (" + baseline.GpuDriverVersion + " -> " + followup.GpuDriverVersion + ")");
             if (!baseline.IsValidForComparison)
                 cmp.IncomparabilityReasons.Add("Baseline capture confounded: " + string.Join("; ", baseline.ConfoundingFactors));
             if (!followup.IsValidForComparison)
@@ -316,15 +415,28 @@ namespace Eve.Core
             cmp.Low01PctFpsDeltaPct = Math.Round(((followup.Low01PctFps - baseline.Low01PctFps) / Math.Max(0.1, baseline.Low01PctFps)) * 100.0, 2);
             cmp.P99MsDelta = Math.Round(followup.P99Ms - baseline.P99Ms, 3);
 
+            // Welch t over 1-second FPS block means
+            cmp.TStatistic = ComputeWelchT(baseline.BlockMeanFps, followup.BlockMeanFps);
+            bool statSignificant = Math.Abs(cmp.TStatistic) >= 2.1;
+            cmp.Confidence = statSignificant && baseline.SampleCount >= 1800 && followup.SampleCount >= 1800 ? "High"
+                           : (statSignificant ? "Moderate" : "Low");
+
+            if (baseline.ResolutionSource != "ProcessWindowClientRect" || followup.ResolutionSource != "ProcessWindowClientRect")
+                cmp.Limitations.Add("Render resolution inferred from display/window dimensions; in-game render scale was not directly read.");
+            if (baseline.Low01PctPreliminary || followup.Low01PctPreliminary)
+                cmp.Limitations.Add("0.1% low FPS is preliminary (<3000 frames captured).");
+            if (baseline.QualityContext == "Unlabeled" || followup.QualityContext == "Unlabeled")
+                cmp.Limitations.Add("Graphics quality settings were unlabeled.");
+
             if (cmp.AvgFpsDeltaPct <= -3.0 || cmp.Low1PctFpsDeltaPct <= -3.0)
             {
                 cmp.Verdict = VerificationOutcome.RegressionDetected;
-                cmp.Summary = string.Format("Regression detected: Avg {0:+0.0;-0.0}% · 1% Low {1:+0.0;-0.0}%", cmp.AvgFpsDeltaPct, cmp.Low1PctFpsDeltaPct);
+                cmp.Summary = string.Format("Observed regression ({0} confidence): Avg {1:+0.0;-0.0}% · 1% Low {2:+0.0;-0.0}%", cmp.Confidence, cmp.AvgFpsDeltaPct, cmp.Low1PctFpsDeltaPct);
             }
             else if (cmp.AvgFpsDeltaPct >= 3.0 || cmp.Low1PctFpsDeltaPct >= 3.0)
             {
                 cmp.Verdict = VerificationOutcome.ImprovementVerified;
-                cmp.Summary = string.Format("Measured improvement: Avg {0:+0.0;-0.0}% · 1% Low {1:+0.0;-0.0}%", cmp.AvgFpsDeltaPct, cmp.Low1PctFpsDeltaPct);
+                cmp.Summary = string.Format("Observed improvement ({0} confidence): Avg {1:+0.0;-0.0}% · 1% Low {2:+0.0;-0.0}%", cmp.Confidence, cmp.AvgFpsDeltaPct, cmp.Low1PctFpsDeltaPct);
             }
             else
             {
@@ -332,6 +444,17 @@ namespace Eve.Core
                 cmp.Summary = string.Format("No meaningful difference (within +/-3%): Avg {0:+0.0;-0.0}% · 1% Low {1:+0.0;-0.0}%", cmp.AvgFpsDeltaPct, cmp.Low1PctFpsDeltaPct);
             }
             return cmp;
+        }
+
+        static double ComputeWelchT(List<double> a, List<double> b)
+        {
+            if (a == null || b == null || a.Count < 4 || b.Count < 4) return 0;
+            double ma = a.Average(), mb = b.Average();
+            double va = a.Sum(x => (x - ma) * (x - ma)) / (a.Count - 1);
+            double vb = b.Sum(x => (x - mb) * (x - mb)) / (b.Count - 1);
+            double se = Math.Sqrt(va / a.Count + vb / b.Count);
+            if (se <= 1e-6) return 0;
+            return Math.Round((mb - ma) / se, 2);
         }
 
         static int FindCol(string[] headers, params string[] names)

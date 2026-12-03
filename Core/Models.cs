@@ -1,9 +1,37 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Web.Script.Serialization;
 
 namespace Eve.Core
 {
+    public enum OperationVerdict
+    {
+        Verified,          // Post-change state independently confirms the requested configuration
+        RestartRequired,   // Configuration present; effect cannot be confirmed until restart
+        Failed,            // Operation failed or post-change state does not match request
+        Skipped,           // Nothing was changed (not needed, nothing selected, dry run)
+        NotAttempted,      // Requested but never reached (earlier failure aborted the session)
+        Unverified         // Applied, but available evidence cannot confirm it
+    }
+
+    public class OperationVerification
+    {
+        public string RuleId;
+        public OperationVerdict Verdict;
+        public string Detail = "";
+    }
+
+    public class SessionVerificationReport
+    {
+        public string SessionId = "";
+        public List<OperationVerification> Operations = new List<OperationVerification>();
+        public VerificationOutcome Overall = VerificationOutcome.NotRun;
+        public bool BeforeEvidenceAvailable;
+        public bool PerformanceMeasured = false;   // Configuration verification NEVER implies measured performance
+        public string Summary = "";
+    }
+
     public enum FormFactor { Unknown, Desktop, Laptop, Workstation, Handheld }
     public enum InterventionClass { Automatic, Optional, Guided }
     public enum JustificationTier { Supported, Applicable, Justified, Beneficial, VerifiedBeneficial }
@@ -63,7 +91,9 @@ namespace Eve.Core
         RegressionDetected,
         InsufficientEvidence,
         IncomparableWorkload,
-        RestartRequired
+        RestartRequired,
+        PartiallyVerified,
+        ConfigurationFailed
     }
 
     public enum DriftKind
@@ -386,6 +416,11 @@ namespace Eve.Core
         public string SessionId;
         public string ProcessName;
         public string Resolution = "Unknown";
+        public string ResolutionSource = "Unknown";   // ProcessWindowClientRect (measured) | PrimaryDisplayFallback (NOT proof of render resolution)
+        public string GpuDriverVersion = "";
+        public int DisplayCount;
+        public bool Low01PctPreliminary = true;       // 0.1% low needs >= 3000 frames to be treated as more than preliminary
+        public List<double> BlockMeanFps = new List<double>(); // Per-second mean FPS blocks used for confidence estimation
         public int RefreshHz;
         public string QualityContext = "Unlabeled";
         public DateTime CapturedAtUtc = DateTime.UtcNow;
@@ -424,6 +459,11 @@ namespace Eve.Core
         public double Low1PctFpsDeltaPct;
         public double Low01PctFpsDeltaPct;
         public double P99MsDelta;
+        public double TStatistic;                       // Welch t over per-second FPS blocks (autocorrelation-robust)
+        public string Confidence = "Low";               // Low | Moderate | High
+        public bool AttributableToEve = false;          // Observed difference between sessions is NOT proof EVE caused it
+        public string AttributionNote = "";
+        public List<string> Limitations = new List<string>();
         public List<string> IncomparabilityReasons = new List<string>();
         public string Summary = "";
     }
@@ -471,6 +511,10 @@ namespace Eve.Core
         public string InvestigationId = "";
         public string[] DependsOnFacts = new string[0];
         public string[] ConflictsWith = new string[0];
+        public string[] Prerequisites = new string[0];  // Rule IDs that must be applied in the same manifest or already optimal
+        public int ExecutionTier = 50;                   // Deterministic ordering tier (lower runs first); not name-based
+        public bool RequiresIsolation = false;           // Executes in its own revalidated phase after batch operations
+        public bool SupportsSubSelection = false;        // Compound fix: requires an explicit sub-item selection (empty means none)
     }
 
     public class RuleEvaluation
@@ -511,6 +555,7 @@ namespace Eve.Core
         public string OriginalValue;
         public string NewValueType;
         public string NewValue;
+        public string View = "Registry64";
     }
 
     public class RuleExecutionResult
@@ -533,8 +578,17 @@ namespace Eve.Core
         public PerformanceBaseline BaselineBefore;
         public PerformanceBaseline BaselineAfter;
         public List<RuleExecutionResult> Results = new List<RuleExecutionResult>();
-        public bool RolledBack;
+        public List<string> RequestedRuleIds = new List<string>();
+        public bool RolledBack;                 // True ONLY when every journaled operation was verified restored
+        public string RollbackState = "";       // "", RolledBack, RolledBackWithConflicts, RecoveryRequired
+        public string Outcome = "";             // Completed, Failed, DryRun
+        public string FailureReason = "";
+        public string PersistenceWarning = "";
         public DateTime? RolledBackAtUtc;
+        public SessionVerificationReport Verification;
+
+        [ScriptIgnore]
+        public SystemCapabilities PreInterventionSnapshot;   // In-memory pre-change evidence (journal holds durable originals)
     }
 
     public class PortableProfile
@@ -565,6 +619,9 @@ namespace Eve.Core
         public List<string> AppliedRuleIds = new List<string>();
         public List<TuningSessionRecord> Sessions = new List<TuningSessionRecord>();
         public List<WorkloadCaptureSession> WorkloadBaselines = new List<WorkloadCaptureSession>();
+        public string PendingRestartSessionId = "";
+        public string LastWorkloadVerdict = "";
+        public string LastWorkloadSummary = "";
     }
 
     public class EngineReport
