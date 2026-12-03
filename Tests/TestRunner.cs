@@ -17,7 +17,7 @@ namespace Eve.Tests
         public PerformanceBaseline CaptureBaseline() { return new PerformanceBaseline { AvailableRamGB = Cap.AvailableRamGB }; }
     }
 
-    class MockMutator : ISystemMutator, INvidiaDrsMutator
+    class MockMutator : ISystemMutator, INvidiaDrsMutator, IAppConfigMutator
     {
         public bool IsElevated { get; set; }
         public bool IsSimulationOnly { get { return false; } }
@@ -26,6 +26,8 @@ namespace Eve.Tests
         public string PowerPlan = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"; // Default High Performance GUID
         public int NvidiaPowerMode = 5;
         public Dictionary<uint, uint> NvidiaDrsSettings = new Dictionary<uint, uint>();
+        public Dictionary<string, uint> NvidiaAppSettings = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> ObsKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public bool HasNvidiaDrs = true;
         public int WriteCount = 0;
         public Func<RegistryHive, string, string, Exception> WriteInterceptor;
@@ -129,6 +131,47 @@ namespace Eve.Tests
                 else NvidiaDrsSettings[settingId] = value;
                 WriteCount++;
             }
+            return true;
+        }
+
+        static string AppKey(string exe, uint id) { return (exe ?? "") + "|0x" + id.ToString("X8"); }
+
+        public bool TryGetAppSetting(string appExeName, uint settingId, out bool existed, out uint value)
+        {
+            existed = false; value = 0;
+            if (!HasNvidiaDrs) return false;
+            if (NvidiaAppSettings.TryGetValue(AppKey(appExeName, settingId), out value)) { existed = true; return true; }
+            return true;
+        }
+
+        public bool SetAppSetting(string appExeName, uint settingId, uint value, bool dryRun, out string error)
+        {
+            error = "";
+            if (!HasNvidiaDrs) { error = "NVAPI unavailable in mock"; return false; }
+            if (!NvidiaDrsApi.IsAuthorizedSettingAndValue(settingId, value)) { error = "Unsupported per-app DRS setting/value"; return false; }
+            if (!dryRun) { NvidiaAppSettings[AppKey(appExeName, settingId)] = value; WriteCount++; }
+            return true;
+        }
+
+        public bool DeleteAppSetting(string appExeName, uint settingId, bool dryRun, out string error)
+        {
+            error = "";
+            if (!HasNvidiaDrs) { error = "NVAPI unavailable in mock"; return false; }
+            if (!dryRun) { NvidiaAppSettings.Remove(AppKey(appExeName, settingId)); WriteCount++; }
+            return true;
+        }
+
+        public bool TryReadObsKey(string filePath, string key, out string value)
+        {
+            return ObsKeys.TryGetValue((filePath ?? "") + "|" + (key ?? ""), out value);
+        }
+
+        public bool WriteObsKey(string filePath, string key, string value, bool dryRun, out string error)
+        {
+            error = "";
+            string k = (filePath ?? "") + "|" + (key ?? "");
+            if (!ObsKeys.ContainsKey(k)) { error = "OBS key not found in mock: " + key; return false; }
+            if (!dryRun) { ObsKeys[k] = value; WriteCount++; }
             return true;
         }
     }
@@ -491,6 +534,7 @@ namespace Eve.Tests
             VeritasTests.RunAll(Assert);
             PropertyTests.RunAll(Assert);
             ApexChallengeTests.RunAll(Assert);
+            ExpertReferencePlans.RunAll(Assert);
 
             Console.WriteLine(string.Format("\nEVE LAB Summary: {0} passed, {1} failed. (All tests above are Simulation/Integration; run eve-cli on host for Physical Hardware validation.)", _pass, _fail));
             return _fail == 0 ? 0 : 1;

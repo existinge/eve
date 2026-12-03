@@ -174,7 +174,7 @@ namespace Eve.Core
 
             int ni = 0;
             foreach (var n in src.Networks)
-                o.Networks.Add(new NetworkInfo { Name = "Adapter " + (++ni), Description = "", IsEthernet = n.IsEthernet, LinkSpeed = SafeText(n.LinkSpeed, "Unknown"), EeeEnabled = n.EeeEnabled, RssEnabled = n.RssEnabled });
+                o.Networks.Add(new NetworkInfo { Name = "Adapter " + (++ni), Description = "", IsEthernet = n.IsEthernet, LinkSpeed = SafeText(n.LinkSpeed, "Unknown"), EeeParamName = SafeToken.IsMatch(n.EeeParamName ?? "") ? n.EeeParamName : "*EEE", EeeValidated = n.EeeValidated, RssValidated = n.RssValidated, EeeEnabled = n.EeeEnabled, RssEnabled = n.RssEnabled });
 
             o.Audio = new AudioInfo { EqualizerApoHooks = src.Audio.EqualizerApoHooks, HasBluetoothAudio = src.Audio.HasBluetoothAudio };
             for (int i = 0; i < (src.Audio.ActiveRenderDevices != null ? src.Audio.ActiveRenderDevices.Count : 0); i++)

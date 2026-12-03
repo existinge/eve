@@ -38,6 +38,8 @@ namespace Eve.Core
                 new BrowserBackgroundDebloatRule(),
                 new RedundantOverlaysRule(),
                 new EthernetPowerSavingRule(),
+                new NvidiaAppProfileRule(),
+                new ObsOptimizationRule(),
                 new DirectXFlipModelRule(),
                 new WindowedGameOptimizationsRule(),
                 new HybridGpuRoutingRule()
@@ -2167,7 +2169,18 @@ namespace Eve.Core
                 reason = "Skipped shader cache expansion because system drive has less than 25 GB free.";
                 return false;
             }
-            reason = "NVIDIA GPU with sufficient system drive headroom.";
+            // Distinguish available capacity from actual cache pressure:
+            // Driver default (~4 GB) is typically sufficient for 0-1 games unless shader stalls were measured.
+            int gameCount = model.Capabilities.DiscoveredGameExes != null ? model.Capabilities.DiscoveredGameExes.Count : 0;
+            bool observedStalls = model.WorkloadSessions != null && model.WorkloadSessions.Any(w => w.StallCount33Ms >= 3 || w.SevereStallCount50Ms >= 1);
+            if (g.NvidiaShaderCacheMB.Value == 0u && gameCount < 2 && !observedStalls)
+            {
+                reason = "Driver Default (~4 GB) shader cache has no observed cache pressure (fewer than 2 games discovered and no shader stalls measured).";
+                return false;
+            }
+            reason = observedStalls
+                ? "Measured frame-time stalls with NVIDIA shader cache below 10 GB."
+                : ("Multi-game library (" + gameCount + " games) with sufficient system drive headroom.");
             return true;
         }
 
@@ -2225,13 +2238,13 @@ namespace Eve.Core
                 StageNumber = 3,
                 Domain = "Graphics & Displays",
                 OutcomeGroup = "Lower input latency",
-                Title = "Enable NVIDIA Low Latency Mode (On)",
-                VerifiedConditionTitle = "NVIDIA Low Latency Mode is active",
-                Summary = "Caps the driver's pre-rendered frame queue to 1 (On) for DX9/DX11 titles that do not implement NVIDIA Reflex natively, reducing input latency without Ultra's pacing overhead.",
-                WhyItMatters = "Queued pre-rendered frames add 1-2 frames of input latency when GPU utilization approaches 99% in games without native Reflex support.",
-                TechnicalDetail = "Uses documented NVAPI DRS BaseProfile setting 0x00A879CF (0 -> 1 On). Titles with native NVIDIA Reflex override this automatically. Reversible via write-ahead journal.",
-                ExpectedBenefit = "Lower render-queue input latency under high GPU load; best verified via A/B experiment.",
-                Tradeoff = "Experimental; may slightly reduce peak FPS in heavily CPU-bound legacy titles. Reversible via Undo.",
+                Title = "Enable NVIDIA Low Latency Mode (On) for DX9/DX11 titles",
+                VerifiedConditionTitle = "NVIDIA Low Latency Mode is configured",
+                Summary = "Caps the driver's pre-rendered frame queue to 1 (On) for DX9/DX11 titles that lack native NVIDIA Reflex. DX12 and Vulkan games ignore this driver setting and manage their own queues (or use native Reflex).",
+                WhyItMatters = "In GPU-bound DX9/DX11 games without native Reflex, queued pre-rendered frames add 1-2 frames of input latency. Prefer per-application profiles when mixing DX11 and CPU-bound titles.",
+                TechnicalDetail = "Uses documented NVAPI DRS BaseProfile setting 0x00A879CF (0 -> 1 On). Does not apply to DX12/Vulkan; titles with native NVIDIA Reflex override this automatically. Reversible via write-ahead journal.",
+                ExpectedBenefit = "Lower render-queue latency in GPU-bound DX9/DX11 games without native Reflex; verify per workload.",
+                Tradeoff = "Experimental; no effect on DX12/Vulkan and may reduce peak FPS in CPU-bound DX11 titles. Reversible via Undo.",
                 Class = InterventionClass.Optional,
                 Risk = RiskLevel.Low,
                 Evidence = EvidenceQuality.Moderate,
@@ -2337,13 +2350,23 @@ namespace Eve.Core
                 reason = "Core parking is preserved while system is thermally constrained.";
                 return false;
             }
+            if (cap.Cpu.IsHybrid)
+            {
+                reason = "Core parking is preserved on hybrid (P+E core) CPUs because Windows Thread Director relies on heterogeneous parking.";
+                return false;
+            }
+            if (cap.Cpu.IsDualCcdX3D)
+            {
+                reason = "Core parking is preserved on dual-CCD AMD X3D processors (" + cap.Cpu.Name + ") because AMD 3D V-Cache Performance Optimizer relies on parking the frequency CCD during games.";
+                return false;
+            }
             Guid g;
             if (!cap.Os.AcCoreParkingMinPct.HasValue || string.IsNullOrWhiteSpace(cap.Os.ActivePowerPlanGuid) || !Guid.TryParse(cap.Os.ActivePowerPlanGuid.Trim('{', '}'), out g))
             {
                 reason = "Active power scheme AC core parking setting unavailable.";
                 return false;
             }
-            reason = "Plugged-in desktop with readable active power scheme core parking state.";
+            reason = "Plugged-in homogeneous desktop CPU with readable active power scheme core parking state.";
             return true;
         }
 
@@ -2414,19 +2437,19 @@ namespace Eve.Core
             };
         }
 
-        List<Tuple<string, string, bool?>> GetAffectedBrowsers(SystemCapabilities cap)
+        List<Tuple<string, string, string>> GetAffectedBrowsers(SystemCapabilities cap)
         {
-            var list = new List<Tuple<string, string, bool?>>();
+            var list = new List<Tuple<string, string, string>>();
             if (cap == null) return list;
             bool hasChrome = cap.RunningProcesses.Any(p => string.Equals(p, "chrome", StringComparison.OrdinalIgnoreCase)) || cap.Os.ChromeBackgroundModeEnabled == true;
             bool hasEdge = cap.RunningProcesses.Any(p => string.Equals(p, "msedge", StringComparison.OrdinalIgnoreCase)) || cap.Os.EdgeBackgroundModeEnabled == true;
             bool hasBrave = cap.RunningProcesses.Any(p => string.Equals(p, "brave", StringComparison.OrdinalIgnoreCase)) || cap.Os.BraveBackgroundModeEnabled == true;
             if (hasChrome && cap.Os.ChromeBackgroundModeEnabled != false)
-                list.Add(Tuple.Create("Google Chrome", @"SOFTWARE\Policies\Google\Chrome", cap.Os.ChromeBackgroundModeEnabled));
+                list.Add(Tuple.Create("chrome", "Google Chrome", @"SOFTWARE\Policies\Google\Chrome"));
             if (hasEdge && cap.Os.EdgeBackgroundModeEnabled != false)
-                list.Add(Tuple.Create("Microsoft Edge", @"SOFTWARE\Policies\Microsoft\Edge", cap.Os.EdgeBackgroundModeEnabled));
+                list.Add(Tuple.Create("msedge", "Microsoft Edge", @"SOFTWARE\Policies\Microsoft\Edge"));
             if (hasBrave && cap.Os.BraveBackgroundModeEnabled != false)
-                list.Add(Tuple.Create("Brave", @"SOFTWARE\Policies\BraveSoftware\Brave", cap.Os.BraveBackgroundModeEnabled));
+                list.Add(Tuple.Create("brave", "Brave", @"SOFTWARE\Policies\BraveSoftware\Brave"));
             return list;
         }
 
@@ -2448,31 +2471,44 @@ namespace Eve.Core
         {
             string reason;
             bool app = IsApplicable(model, out reason);
-            var targets = app ? GetAffectedBrowsers(model.Capabilities) : new List<Tuple<string, string, bool?>>();
+            var targets = app ? GetAffectedBrowsers(model.Capabilities) : new List<Tuple<string, string, string>>();
             bool opt = targets.Count == 0;
-            string names = opt ? "Disabled" : string.Join(", ", targets.Select(t => t.Item1).ToArray());
+            string names = opt ? "Disabled" : string.Join(", ", targets.Select(t => t.Item2).ToArray());
+            var subItems = targets.Select(t => new SelectableSubItem
+            {
+                Id = t.Item1,
+                Label = t.Item2,
+                Detail = "Stops background extensions/notifications after all " + t.Item2 + " windows close",
+                DefaultSelected = true
+            }).ToList();
             return new RuleEvaluation
             {
                 Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = opt,
                 CheckOutcome = !app ? CheckOutcome.Passed : (opt ? CheckOutcome.Passed : CheckOutcome.FixAvailable),
                 MetricBadge = opt ? "Background off" : (targets.Count + " browser(s)"),
                 ExcludedByUser = excludedByUser,
+                SubItems = subItems,
                 CurrentStateSummary = opt ? "Browser background-mode policy is disabled for detected browsers" : ("Background mode allowed for: " + names),
-                PlannedActionSummary = opt ? "No change needed" : ("Disable hidden background mode for " + names + " (0-UAC HKCU policy)")
+                PlannedActionSummary = opt ? "No change needed" : ("Optionally disable background mode per browser (" + names + "); uncheck any browser where you rely on background extensions or push notifications")
             };
         }
 
         public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
         {
             var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
-            var targets = GetAffectedBrowsers(model.Capabilities);
-            if (targets.Count == 0) { res.Success = true; res.Skipped = true; res.Message = "Browser background mode already disabled."; return res; }
-            foreach (var t in targets)
-                res.Changes.Add(mutator.WriteRegistry(RegistryHive.CurrentUser, t.Item2, "BackgroundModeEnabled", 0, RegistryValueKind.DWord, dryRun));
+            var allTargets = GetAffectedBrowsers(model.Capabilities);
+            string subSelection = model.GetFact("fix.subitems." + Meta.Id, "");
+            var allowed = new HashSet<string>(subSelection.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
+            var chosen = (model.GetFact("fix.subitems.explicit." + Meta.Id, "") == "true")
+                ? allTargets.Where(t => allowed.Contains(t.Item1)).ToList()
+                : allTargets;
+            if (chosen.Count == 0) { res.Success = true; res.Skipped = true; res.Message = "No browsers selected for background-mode restriction."; return res; }
+            foreach (var t in chosen)
+                res.Changes.Add(mutator.WriteRegistry(RegistryHive.CurrentUser, t.Item3, "BackgroundModeEnabled", 0, RegistryValueKind.DWord, dryRun));
             res.Success = true;
             res.Message = dryRun
-                ? "[Dry-Run] Would disable background mode for " + string.Join(", ", targets.Select(x => x.Item1).ToArray()) + "."
-                : "Disabled hidden background mode for " + string.Join(", ", targets.Select(x => x.Item1).ToArray()) + " (reversible via Undo).";
+                ? "[Dry-Run] Would disable background mode for " + string.Join(", ", chosen.Select(x => x.Item2).ToArray()) + "."
+                : "Disabled hidden background mode for " + string.Join(", ", chosen.Select(x => x.Item2).ToArray()) + " (reversible via Undo).";
             res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
             return res;
         }
@@ -2484,7 +2520,9 @@ namespace Eve.Core
         }
     }
 
-    // STAGE 5: True Debloater — Disable Redundant Xbox Game Bar Overlay Hook When Other Overlays Are Active
+    // STAGE 5: Controller Guide-Button Game Bar Activation (UseNexusForGameBarEnabled)
+    // Audited: UseNexusForGameBarEnabled ONLY controls whether the Xbox controller Nexus/Guide button opens Game Bar.
+    // It does NOT claim to remove DXGI overlay hooks or background graphics contention.
     public class RedundantOverlaysRule : IOptimizationRule
     {
         const string GbKey = @"Software\Microsoft\GameBar";
@@ -2497,16 +2535,16 @@ namespace Eve.Core
                 StageNumber = 5,
                 Domain = "Background Overhead",
                 OutcomeGroup = "Less background overhead",
-                Title = "Disable redundant Game Bar overlay hook",
-                VerifiedConditionTitle = "No redundant Game Bar overlay contention",
-                Summary = "Xbox Game Bar overlay hook is enabled alongside another active overlay/recorder (OBS, Discord, NVIDIA Overlay, or Steam). Disabling the redundant Game Bar hook reduces DXGI presentation overhead while keeping Windows Game Mode active.",
-                WhyItMatters = "Stacking multiple DirectX/DXGI overlay hooks increases frame-presentation latency and can interfere with MPO hardware composition.",
-                TechnicalDetail = "Sets HKCU\\Software\\Microsoft\\GameBar\\UseNexusForGameBarEnabled = 0 (0-UAC, leaves AllowAutoGameMode untouched, reversible via Undo).",
-                ExpectedBenefit = "Cleaner DXGI presentation path and fewer overlay hooks.",
-                Tradeoff = "Pressing the Xbox controller Guide button will not open Game Bar; reversible via Undo.",
+                Title = "Stop Xbox controller button from opening Game Bar",
+                VerifiedConditionTitle = "Controller Guide button does not launch Game Bar",
+                Summary = "Xbox controller Guide-button activation for Game Bar is enabled alongside another active overlay/recorder (OBS, Discord, NVIDIA Overlay, or Steam). Disabling this prevents accidental Game Bar launches while preserving Windows Game Mode.",
+                WhyItMatters = "Prevents accidental Game Bar popups when using a controller with Steam Big Picture or other overlays. Note: this setting controls controller-button activation only and does not remove DXGI overlay hooks.",
+                TechnicalDetail = "Sets HKCU\\Software\\Microsoft\\GameBar\\UseNexusForGameBarEnabled = 0 (0-UAC; controls controller Nexus button activation only; leaves AllowAutoGameMode untouched; reversible via Undo).",
+                ExpectedBenefit = "Avoids unintended Game Bar activation from controller Guide button; not a graphics-pipeline performance tweak.",
+                Tradeoff = "Pressing the Xbox controller Guide button will not open Game Bar (Win+G still works); reversible via Undo.",
                 Class = InterventionClass.Optional,
                 Risk = RiskLevel.Low,
-                Evidence = EvidenceQuality.High,
+                Evidence = EvidenceQuality.Moderate,
                 ExecutionTier = 46,
                 RequiresAdmin = false,
                 RequiresRestart = false
@@ -2529,7 +2567,7 @@ namespace Eve.Core
         {
             bool hasOther = HasOtherOverlayOrRecorder(model.Capabilities);
             bool hasGb = model.Capabilities.Os.GameBarEnabled.HasValue;
-            reason = (hasOther && hasGb) ? "Xbox Game Bar hook detected alongside another overlay or capture tool." : "No redundant Game Bar overlay contention detected.";
+            reason = (hasOther && hasGb) ? "Controller Game Bar activation is enabled alongside another overlay or capture tool." : "No controller Game Bar activation conflict detected.";
             return hasOther && hasGb;
         }
 
@@ -2542,20 +2580,20 @@ namespace Eve.Core
             {
                 Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = !redundant,
                 CheckOutcome = !app ? CheckOutcome.Passed : (redundant ? CheckOutcome.FixAvailable : CheckOutcome.Passed),
-                MetricBadge = redundant ? "Stacked overlays" : "Clean",
+                MetricBadge = redundant ? "Controller Game Bar On" : "Off",
                 ExcludedByUser = excludedByUser,
-                CurrentStateSummary = redundant ? "Xbox Game Bar hook active alongside another overlay/recorder" : "No redundant Game Bar hook contention",
-                PlannedActionSummary = redundant ? "Disable Xbox Game Bar overlay hook (Game Mode stays enabled)" : "No change needed"
+                CurrentStateSummary = redundant ? "Controller Guide button launches Game Bar alongside another overlay/recorder" : "Controller Guide-button Game Bar activation is off",
+                PlannedActionSummary = redundant ? "Disable controller Guide-button launch of Game Bar (Game Mode stays enabled)" : "No change needed"
             };
         }
 
         public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
         {
             var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
-            if (model.Capabilities.Os.GameBarEnabled != true) { res.Success = true; res.Skipped = true; res.Message = "Game Bar overlay hook already disabled."; return res; }
+            if (model.Capabilities.Os.GameBarEnabled != true) { res.Success = true; res.Skipped = true; res.Message = "Controller Game Bar activation already disabled."; return res; }
             res.Changes.Add(mutator.WriteRegistry(RegistryHive.CurrentUser, GbKey, "UseNexusForGameBarEnabled", 0, RegistryValueKind.DWord, dryRun));
             res.Success = true;
-            res.Message = dryRun ? "[Dry-Run] Would disable redundant Xbox Game Bar overlay hook." : "Disabled redundant Xbox Game Bar overlay hook (reversible via Undo).";
+            res.Message = dryRun ? "[Dry-Run] Would disable controller Guide-button Game Bar activation." : "Disabled controller Guide-button Game Bar activation (reversible via Undo).";
             res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
             return res;
         }
@@ -2567,8 +2605,8 @@ namespace Eve.Core
         }
     }
 
-    // STAGE 6: Wired Desktop Ethernet Power Saving & RSS Optimization (*EEE = 0, *RSS = 1)
-    // Strictly refuses Wi-Fi adapters, laptops, and battery power!
+    // STAGE 6: Wired Desktop Ethernet Power Saving & RSS Optimization (Adapter-Validated *EEE / *RSS)
+    // Strictly validates adapter NDI enum metadata, refuses Wi-Fi/laptops/battery, and warns about link reset.
     public class EthernetPowerSavingRule : IOptimizationRule
     {
         public RuleMetadata Meta { get; private set; }
@@ -2580,13 +2618,13 @@ namespace Eve.Core
                 StageNumber = 6,
                 Domain = "Network & Audio",
                 OutcomeGroup = "Lower network latency",
-                Title = "Optimize wired Ethernet latency (disable EEE, enable RSS)",
+                Title = "Optimize wired Ethernet latency (validated EEE / RSS)",
                 VerifiedConditionTitle = "Wired Ethernet adapter configured for low latency",
-                Summary = "Your active wired desktop Ethernet adapter has Energy-Efficient Ethernet (EEE) enabled or Receive Side Scaling (RSS) disabled. Adjusting these reduces packet-wake jitter and spreads network interrupts across CPU cores.",
-                WhyItMatters = "EEE puts the Ethernet PHY into low-power idle states between bursts, causing periodic latency spikes in real-time games and voice chat; RSS prevents a single CPU core from bottlenecking packet processing.",
-                TechnicalDetail = "Sets *EEE=\"0\" (and *RSS=\"1\" if disabled) under the active Ethernet adapter's HKLM Control\\Class\\{4d36e972-...}\\00xx key. Strictly desktop wired Ethernet only; reversible via Undo.",
-                ExpectedBenefit = "More consistent ping and lower packet jitter on wired desktop connections.",
-                Tradeoff = "Negligible (~0.5W) Ethernet PHY power increase. Experimental; takes effect on adapter re-init/restart. Reversible via Undo.",
+                Summary = "Your active wired desktop Ethernet adapter exposes Energy-Efficient Ethernet (EEE) enabled or Receive Side Scaling (RSS) disabled, with driver-validated parameter enums. Adjusting these can reduce packet-wake jitter, but requires network measurement to confirm actual latency improvement.",
+                WhyItMatters = "EEE can place the Ethernet PHY into low-power idle states between bursts on some NICs/switches; RSS distributes packet interrupts across CPU cores instead of one core.",
+                TechnicalDetail = "Validates adapter Ndi\\params\\<param>\\enum before setting EEE=0 and/or *RSS=1 under HKLM Control\\Class\\{4d36e972-...}\\00xx. Desktop wired Ethernet only; takes effect on adapter re-init/restart (brief connectivity reset); reversible via Undo.",
+                ExpectedBenefit = "Potentially lower packet-wake jitter on NICs/switches affected by EEE; verify with latency measurement.",
+                Tradeoff = "Experimental; requires adapter reset/reboot (brief link drop) and ~0.5W PHY power. Reversible via Undo.",
                 Class = InterventionClass.Optional,
                 Risk = RiskLevel.Low,
                 Evidence = EvidenceQuality.Moderate,
@@ -2603,7 +2641,7 @@ namespace Eve.Core
             return cap.Networks.FirstOrDefault(n =>
                 n.IsEthernet &&
                 !string.IsNullOrEmpty(n.RegistrySubKey) &&
-                (n.EeeEnabled == true || n.RssEnabled == false));
+                ((n.EeeEnabled == true && n.EeeValidated) || (n.RssEnabled == false && n.RssValidated)));
         }
 
         public bool IsApplicable(SystemIntelligenceModel model, out string reason)
@@ -2614,13 +2652,13 @@ namespace Eve.Core
                 reason = "Ethernet power saving is preserved on laptops and battery-powered devices.";
                 return false;
             }
-            var eth = cap.Networks != null ? cap.Networks.FirstOrDefault(n => n.IsEthernet && (n.EeeEnabled.HasValue || n.RssEnabled.HasValue)) : null;
+            var eth = cap.Networks != null ? cap.Networks.FirstOrDefault(n => n.IsEthernet && ((n.EeeEnabled.HasValue && n.EeeValidated) || (n.RssEnabled.HasValue && n.RssValidated))) : null;
             if (eth == null)
             {
-                reason = "No active wired Ethernet adapter with readable EEE/RSS settings found.";
+                reason = "No active wired Ethernet adapter with driver-validated EEE/RSS enum parameters found.";
                 return false;
             }
-            reason = "Active wired desktop Ethernet adapter with readable EEE/RSS configuration.";
+            reason = "Active wired desktop Ethernet adapter with driver-validated EEE/RSS parameters.";
             return true;
         }
 
@@ -2628,20 +2666,23 @@ namespace Eve.Core
         {
             string reason;
             bool app = IsApplicable(model, out reason);
-            var eth = app ? model.Capabilities.Networks.FirstOrDefault(n => n.IsEthernet && (n.EeeEnabled.HasValue || n.RssEnabled.HasValue)) : null;
-            bool needsFix = eth != null && (eth.EeeEnabled == true || eth.RssEnabled == false);
+            var eth = app ? model.Capabilities.Networks.FirstOrDefault(n => n.IsEthernet && ((n.EeeEnabled.HasValue && n.EeeValidated) || (n.RssEnabled.HasValue && n.RssValidated))) : null;
+            bool needsEee = eth != null && eth.EeeEnabled == true && eth.EeeValidated;
+            bool needsRss = eth != null && eth.RssEnabled == false && eth.RssValidated;
+            bool needsFix = needsEee || needsRss;
             string state = eth == null ? reason
-                : string.Format("{0}: EEE={1}, RSS={2}", eth.Name,
+                : string.Format("{0}: {1}={2}, RSS={3}", eth.Name,
+                    string.IsNullOrEmpty(eth.EeeParamName) ? "*EEE" : eth.EeeParamName,
                     eth.EeeEnabled.HasValue ? (eth.EeeEnabled.Value ? "On" : "Off") : "Unknown",
                     eth.RssEnabled.HasValue ? (eth.RssEnabled.Value ? "On" : "Off") : "Unknown");
             return new RuleEvaluation
             {
                 Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = !needsFix,
                 CheckOutcome = !app ? CheckOutcome.Passed : (needsFix ? CheckOutcome.FixAvailable : CheckOutcome.Passed),
-                MetricBadge = needsFix ? (eth.EeeEnabled == true ? "EEE On" : "RSS Off") : "Low-latency",
+                MetricBadge = needsFix ? (needsEee ? "EEE On (validated)" : "RSS Off (validated)") : "Low-latency",
                 ExcludedByUser = excludedByUser,
                 CurrentStateSummary = state,
-                PlannedActionSummary = needsFix ? "Disable Energy-Efficient Ethernet (*EEE=0) and ensure Receive Side Scaling (*RSS=1)" : "No change needed"
+                PlannedActionSummary = needsFix ? "Apply driver-validated EEE=0 / *RSS=1 (takes effect after adapter reset/reboot)" : "No change needed"
             };
         }
 
@@ -2650,13 +2691,14 @@ namespace Eve.Core
             var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
             if (!mutator.IsElevated && !dryRun) { res.Success = false; res.Message = "Requires Administrator privileges."; return res; }
             var eth = FindTargetEthernet(model.Capabilities);
-            if (eth == null) { res.Success = true; res.Skipped = true; res.Message = "Wired Ethernet adapter already configured for low latency."; return res; }
-            if (eth.EeeEnabled == true)
-                res.Changes.Add(mutator.WriteRegistry(RegistryHive.LocalMachine, eth.RegistrySubKey, "*EEE", "0", RegistryValueKind.String, dryRun));
-            if (eth.RssEnabled == false)
+            if (eth == null) { res.Success = true; res.Skipped = true; res.Message = "Wired Ethernet adapter already configured or lacks validated NDI enums."; return res; }
+            string eeeParam = (eth.EeeParamName == "EEELinkAdvertisement") ? "EEELinkAdvertisement" : "*EEE";
+            if (eth.EeeEnabled == true && eth.EeeValidated)
+                res.Changes.Add(mutator.WriteRegistry(RegistryHive.LocalMachine, eth.RegistrySubKey, eeeParam, "0", RegistryValueKind.String, dryRun));
+            if (eth.RssEnabled == false && eth.RssValidated)
                 res.Changes.Add(mutator.WriteRegistry(RegistryHive.LocalMachine, eth.RegistrySubKey, "*RSS", "1", RegistryValueKind.String, dryRun));
             res.Success = true;
-            res.Message = dryRun ? "[Dry-Run] Would optimize wired Ethernet EEE/RSS settings." : "Updated wired Ethernet EEE/RSS settings (takes effect after adapter reset or reboot; reversible via Undo).";
+            res.Message = dryRun ? "[Dry-Run] Would apply validated wired Ethernet EEE/RSS settings." : "Updated validated wired Ethernet EEE/RSS settings (takes effect after adapter reset or reboot; reversible via Undo).";
             res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.RestartRequired;
             return res;
         }
@@ -2668,6 +2710,234 @@ namespace Eve.Core
             if (eth == null) return VerificationOutcome.InsufficientEvidence;
             bool ok = (eth.EeeEnabled != true) && (eth.RssEnabled != false);
             return ok ? VerificationOutcome.RestartRequired : VerificationOutcome.ConfigurationFailed;
+        }
+    }
+
+    // STAGE 7: Per-Application NVIDIA DRS Game Profiles (0x1057EB71 PreferMaxPerf per-game, 0x00A879CF On ONLY for DX11 non-Reflex)
+    // Allows Global BaseProfile to remain Optimal Power while individual games get tailored boost & latency rules.
+    public class NvidiaAppProfileRule : IOptimizationRule
+    {
+        public RuleMetadata Meta { get; private set; }
+        public NvidiaAppProfileRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "gfx.nvidia_app_profiles",
+                StageNumber = 7,
+                Domain = "Applications & Workloads",
+                OutcomeGroup = "Improve gaming responsiveness",
+                Title = "Tailor per-game NVIDIA driver profiles",
+                VerifiedConditionTitle = "Per-game NVIDIA driver profiles configured",
+                Summary = "Applies per-application NVIDIA driver settings to discovered games instead of forcing aggressive global policies: Prefer Maximum Performance per game (while desktop stays Optimal Power) and Low Latency Mode = On strictly for DX11 titles without native Reflex.",
+                WhyItMatters = "Different games use different rendering APIs (DX11 vs DX12/Vulkan) and latency pipelines (native Reflex vs driver queue). Per-app profiles deliver maximum boost during gaming without raising desktop idle power.",
+                TechnicalDetail = "Uses documented NVAPI DRS per-application profiles (0x1057EB71=1; 0x00A879CF=1 for DX11 non-Reflex only). Write-ahead journal records prior existence and restores/deletes exact entries on Undo.",
+                ExpectedBenefit = "Consistent in-game boost clocks and tailored DX11 render-queue latency without global power penalty.",
+                Tradeoff = "0-UAC, per-game selectable, fully reversible via Undo.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 70,
+                RequiresAdmin = false,
+                RequiresRestart = false,
+                SupportsSubSelection = false
+            };
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            var g = model.Capabilities != null ? model.Capabilities.PrimaryGpu : null;
+            if (g == null || !string.Equals(g.Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "Per-application NVIDIA DRS profiles apply only to NVIDIA GPUs.";
+                return false;
+            }
+            var profiles = model.WorkloadProfiles != null && model.WorkloadProfiles.Count > 0
+                ? model.WorkloadProfiles
+                : WorkloadClassifier.Classify(model.Capabilities);
+            if (profiles.Count == 0)
+            {
+                reason = "No installed or active games discovered for per-application NVIDIA DRS profiling.";
+                return false;
+            }
+            reason = string.Format("Discovered {0} game workload(s) eligible for tailored per-application NVIDIA DRS profiles.", profiles.Count);
+            return true;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            var profiles = app
+                ? ((model.WorkloadProfiles != null && model.WorkloadProfiles.Count > 0) ? model.WorkloadProfiles : WorkloadClassifier.Classify(model.Capabilities))
+                : new List<WorkloadCharacteristic>();
+            var subItems = profiles.Take(8).Select(p => new SelectableSubItem
+            {
+                Id = p.ExecutableName,
+                Label = p.DisplayName + " (" + p.RenderingApi + ")",
+                Detail = p.RecommendedPerAppActions,
+                DefaultSelected = true
+            }).ToList();
+
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = !app,
+                CheckOutcome = app ? CheckOutcome.FixAvailable : CheckOutcome.Passed,
+                MetricBadge = app ? (profiles.Count + " game profile(s)") : "No games",
+                ExcludedByUser = excludedByUser,
+                SubItems = subItems,
+                CurrentStateSummary = app ? ("Tailored per-app settings ready for: " + string.Join(", ", profiles.Take(4).Select(p => p.DisplayName).ToArray())) : reason,
+                PlannedActionSummary = app ? "Configure per-game NVIDIA Power Mode and DX11 non-Reflex Low Latency Mode (desktop profile unchanged)" : "No change needed"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            var drs = mutator as INvidiaDrsMutator;
+            if (drs == null) { res.Success = false; res.Message = "NVAPI DRS mutator unavailable."; return res; }
+            var profiles = (model.WorkloadProfiles != null && model.WorkloadProfiles.Count > 0)
+                ? model.WorkloadProfiles
+                : WorkloadClassifier.Classify(model.Capabilities);
+            string subSel = model.GetFact("fix.subitems." + Meta.Id, "");
+            var allowed = new HashSet<string>(subSel.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
+            var chosen = (model.GetFact("fix.subitems.explicit." + Meta.Id, "") == "true")
+                ? profiles.Where(p => allowed.Contains(p.ExecutableName)).ToList()
+                : profiles.Take(8).ToList();
+
+            if (chosen.Count == 0) { res.Success = true; res.Skipped = true; res.Message = "No games selected for per-app NVIDIA profile tuning."; return res; }
+
+            int applied = 0;
+            foreach (var p in chosen)
+            {
+                string err;
+                if (!drs.SetAppSetting(p.ExecutableName, NvidiaDrsApi.PREFERRED_PSTATE_ID, 1u, dryRun, out err))
+                { res.Success = false; res.Message = "Failed for " + p.ExecutableName + ": " + err; return res; }
+                if (p.RenderingApi == "DX11" && p.NativeReflexSupported == false)
+                {
+                    if (!drs.SetAppSetting(p.ExecutableName, NvidiaDrsApi.LOW_LATENCY_MODE_ID, 1u, dryRun, out err))
+                    { res.Success = false; res.Message = "Failed Low Latency for " + p.ExecutableName + ": " + err; return res; }
+                }
+                applied++;
+            }
+            res.Success = true;
+            res.Message = dryRun
+                ? ("[Dry-Run] Would apply tailored NVIDIA DRS profiles for " + applied + " game(s).")
+                : ("Applied tailored per-game NVIDIA DRS profiles for " + applied + " game(s) (reversible via Undo).");
+            res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            return VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+        }
+    }
+
+    // STAGE 7: Executable OBS Studio Optimization (closes the application optimization loop!)
+    // Switches CPU-heavy software obs_x264 recording to hardware NVENC on discrete NVIDIA GPUs while preserving quality settings.
+    public class ObsOptimizationRule : IOptimizationRule
+    {
+        public RuleMetadata Meta { get; private set; }
+        public ObsOptimizationRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "app.obs_optimization",
+                StageNumber = 7,
+                Domain = "Applications & Workloads",
+                OutcomeGroup = "Reduce unnecessary graphics overhead",
+                Title = "Switch OBS Studio from CPU x264 to hardware NVENC",
+                VerifiedConditionTitle = "OBS Studio uses hardware video encoding",
+                Summary = "Your active OBS Studio profile uses software CPU x264 encoding despite having a discrete NVIDIA GPU with dedicated NVENC silicon. Switching to hardware NVENC eliminates severe CPU frame-time contention while preserving your recording quality settings.",
+                WhyItMatters = "Software x264 competes directly with games for CPU threads and L3 cache, causing heavy 1% low drops. Dedicated NVENC hardware runs off the 3D shader core path.",
+                TechnicalDetail = "Reversibly updates RecEncoder (or SimpleOutputRecEncoder) in %APPDATA%\\obs-studio\\basic\\profiles\\<active>\\basic.ini to jim_nvenc. Write-ahead journal records exact prior value for 1-click Undo.",
+                ExpectedBenefit = "Substantially lower CPU utilization and smoother game frame pacing while recording or clipping.",
+                Tradeoff = "0-UAC; preserves rate control & bitrate/CQP; takes effect on next OBS start/reload; reversible via Undo.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 72,
+                RequiresAdmin = false,
+                RequiresRestart = false
+            };
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            var obs = model.Capabilities != null ? model.Capabilities.ObsConfig : null;
+            var gpu = model.Capabilities != null ? model.Capabilities.PrimaryGpu : null;
+            if (obs == null || !obs.IsInstalled)
+            {
+                reason = "OBS Studio profile not detected.";
+                return false;
+            }
+            if (gpu == null || gpu.IsIntegrated || !string.Equals(gpu.Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "Executable OBS NVENC switch applies to discrete NVIDIA GPUs.";
+                return false;
+            }
+            reason = "OBS Studio profile detected on discrete NVIDIA GPU.";
+            return true;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            var obs = app ? model.Capabilities.ObsConfig : null;
+            bool usesX264 = obs != null && !string.IsNullOrEmpty(obs.Encoder) && obs.Encoder.IndexOf("x264", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool canWrite = usesX264 && !string.IsNullOrEmpty(obs.BasicIniPath);
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = !usesX264,
+                CheckOutcome = !app ? CheckOutcome.Passed : (canWrite ? CheckOutcome.FixAvailable : (usesX264 ? CheckOutcome.Investigate : CheckOutcome.Passed)),
+                MetricBadge = usesX264 ? ("OBS: " + obs.Encoder) : ("OBS: " + (obs != null ? obs.Encoder : "OK")),
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = obs != null ? ("OBS encoder: " + obs.Encoder + " (" + obs.Preset + ", " + obs.RateControl + ")") : reason,
+                PlannedActionSummary = canWrite ? "Switch OBS profile encoder to hardware jim_nvenc (preserves quality target; reversible via Undo)" : (usesX264 ? "Switch OBS encoder to NVENC in OBS Settings -> Output" : "OBS already uses hardware encoding")
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            var cfg = mutator as IAppConfigMutator;
+            var obs = model.Capabilities != null ? model.Capabilities.ObsConfig : null;
+            if (cfg == null || obs == null || string.IsNullOrEmpty(obs.BasicIniPath))
+            {
+                res.Success = false;
+                res.Message = "OBS profile path or config mutator unavailable.";
+                return res;
+            }
+            string key = "RecEncoder";
+            string cur;
+            if (!cfg.TryReadObsKey(obs.BasicIniPath, key, out cur))
+            {
+                key = "SimpleOutputRecEncoder";
+                if (!cfg.TryReadObsKey(obs.BasicIniPath, key, out cur))
+                {
+                    res.Success = false;
+                    res.Message = "Could not locate RecEncoder or SimpleOutputRecEncoder in OBS basic.ini.";
+                    return res;
+                }
+            }
+            string err;
+            bool ok = cfg.WriteObsKey(obs.BasicIniPath, key, "jim_nvenc", dryRun, out err);
+            res.Success = ok;
+            res.Message = ok
+                ? (dryRun ? "[Dry-Run] Would switch OBS " + key + " from " + cur + " to jim_nvenc." : "Switched OBS " + key + " from " + cur + " to jim_nvenc (reversible via Undo).")
+                : ("Failed: " + err);
+            res.Verification = ok && !dryRun ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.NotRun;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            var obs = after != null ? after.ObsConfig : null;
+            if (obs == null || string.IsNullOrEmpty(obs.Encoder)) return VerificationOutcome.InsufficientEvidence;
+            return obs.Encoder.IndexOf("nvenc", StringComparison.OrdinalIgnoreCase) >= 0
+                ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured
+                : VerificationOutcome.ConfigurationFailed;
         }
     }
 }

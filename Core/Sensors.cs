@@ -828,12 +828,14 @@ namespace Eve.Core
         public const uint PREFERRED_PSTATE_ID = 0x1057EB71;
         public const uint SHADER_CACHE_SIZE_ID = 0x10834FEE;
         public const uint LOW_LATENCY_MODE_ID = 0x00A879CF;
+        public const uint MAX_FRAME_RATE_ID = 0x10835002;
 
         public static bool IsAuthorizedSettingAndValue(uint settingId, uint value)
         {
             if (settingId == PREFERRED_PSTATE_ID) return value == 0 || value == 1 || value == 5;
             if (settingId == SHADER_CACHE_SIZE_ID) return value == 0 || value == 1024 || value == 5120 || value == 10240 || value == 102400 || value == 0xFFFFFFFFu;
             if (settingId == LOW_LATENCY_MODE_ID) return value == 0 || value == 1 || value == 2;
+            if (settingId == MAX_FRAME_RATE_ID) return value == 0 || (value >= 40 && value <= 500);
             return false;
         }
 
@@ -1000,6 +1002,140 @@ namespace Eve.Core
                 finally { ((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0xDAD9CFF8), typeof(NvSessOp)))(sess); }
             }
             catch (Exception ex) { error = "NVAPI DRS modification failed: " + ex.Message; return false; }
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct NVDRS_PROFILE
+        {
+            public uint version;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 2048)] public string profileName;
+            public uint gpuSupport;
+            public uint isPredefined;
+            public uint numOfApps;
+            public uint numOfSettings;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct NVDRS_APPLICATION_V1
+        {
+            public uint version;
+            public uint isPredefined;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 2048)] public string appName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 2048)] public string userFriendlyName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 2048)] public string launcher;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NvFindApp(IntPtr sess, [MarshalAs(UnmanagedType.LPWStr)] string appName, out IntPtr prof, ref NVDRS_APPLICATION_V1 app);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NvCreateProf(IntPtr sess, ref NVDRS_PROFILE profInfo, out IntPtr prof);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NvCreateApp(IntPtr sess, IntPtr prof, ref NVDRS_APPLICATION_V1 app);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NvDelSet(IntPtr sess, IntPtr prof, uint id);
+
+        static NVDRS_APPLICATION_V1 NewApp(string exeName)
+        {
+            var a = new NVDRS_APPLICATION_V1 { appName = exeName, userFriendlyName = exeName, launcher = "" };
+            a.version = (uint)Marshal.SizeOf(typeof(NVDRS_APPLICATION_V1)) | (1u << 16);
+            return a;
+        }
+
+        public static bool TryReadAppSetting(string appExeName, uint settingId, out bool existed, out uint value)
+        {
+            existed = false; value = 0;
+            if (string.IsNullOrWhiteSpace(appExeName)) return false;
+            NvQueryInterface qi;
+            if (!Init(out qi)) return false;
+            try
+            {
+                IntPtr sess = IntPtr.Zero;
+                if (((NvCreateSess)Marshal.GetDelegateForFunctionPointer(qi(0x0694D52E), typeof(NvCreateSess)))(out sess) != 0 || sess == IntPtr.Zero) return false;
+                try
+                {
+                    if (((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0x375DBD6B), typeof(NvSessOp)))(sess) != 0) return false;
+                    IntPtr prof;
+                    var app = NewApp(appExeName);
+                    if (((NvFindApp)Marshal.GetDelegateForFunctionPointer(qi(0xEEE566B2), typeof(NvFindApp)))(sess, appExeName, out prof, ref app) != 0 || prof == IntPtr.Zero)
+                        return true; // Profile not found -> setting does not exist yet
+                    var st = NewSetting(settingId, 0);
+                    if (((NvGetSet)Marshal.GetDelegateForFunctionPointer(qi(0x73BF8338), typeof(NvGetSet)))(sess, prof, settingId, ref st) == 0 && st.isCurrentPredefined == 0)
+                    {
+                        existed = true;
+                        value = st.currentValue;
+                    }
+                    return true;
+                }
+                finally { ((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0xDAD9CFF8), typeof(NvSessOp)))(sess); }
+            }
+            catch { return false; }
+        }
+
+        public static bool TrySetAppSetting(string appExeName, uint settingId, uint value, bool dryRun, out string error)
+        {
+            error = "";
+            if (string.IsNullOrWhiteSpace(appExeName) || appExeName.IndexOf('\\') >= 0 || appExeName.IndexOf('/') >= 0)
+            { error = "Invalid application executable name for NVAPI DRS profile."; return false; }
+            if (!IsAuthorizedSettingAndValue(settingId, value))
+            { error = string.Format("Rejected unsupported NVIDIA DRS per-app setting 0x{0:X8} value {1}.", settingId, value); return false; }
+            if (dryRun) return true;
+            NvQueryInterface qi;
+            if (!Init(out qi)) { error = "NVAPI (nvapi64.dll) unavailable."; return false; }
+            try
+            {
+                IntPtr sess = IntPtr.Zero;
+                if (((NvCreateSess)Marshal.GetDelegateForFunctionPointer(qi(0x0694D52E), typeof(NvCreateSess)))(out sess) != 0 || sess == IntPtr.Zero)
+                { error = "Could not create NVAPI DRS session."; return false; }
+                try
+                {
+                    if (((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0x375DBD6B), typeof(NvSessOp)))(sess) != 0)
+                    { error = "Could not load NVAPI DRS settings."; return false; }
+                    IntPtr prof;
+                    var app = NewApp(appExeName);
+                    if (((NvFindApp)Marshal.GetDelegateForFunctionPointer(qi(0xEEE566B2), typeof(NvFindApp)))(sess, appExeName, out prof, ref app) != 0 || prof == IntPtr.Zero)
+                    {
+                        var pInfo = new NVDRS_PROFILE { profileName = "EVE_" + appExeName, gpuSupport = 1 };
+                        pInfo.version = (uint)Marshal.SizeOf(typeof(NVDRS_PROFILE)) | (1u << 16);
+                        if (((NvCreateProf)Marshal.GetDelegateForFunctionPointer(qi(0xCC176068), typeof(NvCreateProf)))(sess, ref pInfo, out prof) != 0 || prof == IntPtr.Zero)
+                        { error = "Could not create NVAPI DRS profile for " + appExeName; return false; }
+                        var newApp = NewApp(appExeName);
+                        if (((NvCreateApp)Marshal.GetDelegateForFunctionPointer(qi(0x4347A9DE), typeof(NvCreateApp)))(sess, prof, ref newApp) != 0)
+                        { error = "Could not associate " + appExeName + " with NVAPI DRS profile."; return false; }
+                    }
+                    var st = NewSetting(settingId, value);
+                    int rcSet = ((NvSetSet)Marshal.GetDelegateForFunctionPointer(qi(0x577DD202), typeof(NvSetSet)))(sess, prof, ref st);
+                    if (rcSet != 0) { error = "NvAPI_DRS_SetSetting failed for " + appExeName + " (code " + rcSet + ")."; return false; }
+                    int rcSave = ((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0xFCBC7E14), typeof(NvSessOp)))(sess);
+                    if (rcSave != 0) { error = "NvAPI_DRS_SaveSettings failed (code " + rcSave + ")."; return false; }
+                    return true;
+                }
+                finally { ((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0xDAD9CFF8), typeof(NvSessOp)))(sess); }
+            }
+            catch (Exception ex) { error = "NVAPI DRS per-app modification failed: " + ex.Message; return false; }
+        }
+
+        public static bool TryDeleteAppSetting(string appExeName, uint settingId, bool dryRun, out string error)
+        {
+            error = "";
+            if (dryRun) return true;
+            NvQueryInterface qi;
+            if (!Init(out qi)) { error = "NVAPI (nvapi64.dll) unavailable."; return false; }
+            try
+            {
+                IntPtr sess = IntPtr.Zero;
+                if (((NvCreateSess)Marshal.GetDelegateForFunctionPointer(qi(0x0694D52E), typeof(NvCreateSess)))(out sess) != 0 || sess == IntPtr.Zero)
+                { error = "Could not create NVAPI DRS session."; return false; }
+                try
+                {
+                    if (((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0x375DBD6B), typeof(NvSessOp)))(sess) != 0)
+                    { error = "Could not load NVAPI DRS settings."; return false; }
+                    IntPtr prof;
+                    var app = NewApp(appExeName);
+                    if (((NvFindApp)Marshal.GetDelegateForFunctionPointer(qi(0xEEE566B2), typeof(NvFindApp)))(sess, appExeName, out prof, ref app) != 0 || prof == IntPtr.Zero)
+                        return true;
+                    ((NvDelSet)Marshal.GetDelegateForFunctionPointer(qi(0xE4A26362), typeof(NvDelSet)))(sess, prof, settingId);
+                    int rcSave = ((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0xFCBC7E14), typeof(NvSessOp)))(sess);
+                    if (rcSave != 0) { error = "NvAPI_DRS_SaveSettings failed (code " + rcSave + ")."; return false; }
+                    return true;
+                }
+                finally { ((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0xDAD9CFF8), typeof(NvSessOp)))(sess); }
+            }
+            catch (Exception ex) { error = "NVAPI DRS per-app delete failed: " + ex.Message; return false; }
         }
     }
 }

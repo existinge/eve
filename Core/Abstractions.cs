@@ -44,13 +44,23 @@ namespace Eve.Core
         OperationVerification VerifyScoped(SystemCapabilities before, SystemCapabilities after, RuleExecutionResult result);
     }
 
-    // Optional bounded NVIDIA Driver Settings (NVAPI DRS) interface for reversible BaseProfile setting discovery/adjustment.
+    // Optional bounded NVIDIA Driver Settings (NVAPI DRS) interface for reversible BaseProfile & per-app setting discovery/adjustment.
     public interface INvidiaDrsMutator
     {
         bool TryGetGlobalPowerMode(out int mode);
         bool SetGlobalPowerMode(int mode, bool dryRun, out string error);
         bool TryGetGlobalSetting(uint settingId, out uint value);
         bool SetGlobalSetting(uint settingId, uint value, bool dryRun, out string error);
+        bool TryGetAppSetting(string appExeName, uint settingId, out bool existed, out uint value);
+        bool SetAppSetting(string appExeName, uint settingId, uint value, bool dryRun, out string error);
+        bool DeleteAppSetting(string appExeName, uint settingId, bool dryRun, out string error);
+    }
+
+    // Optional bounded file-key mutator strictly for reversible application config optimization (e.g. OBS basic.ini).
+    public interface IAppConfigMutator
+    {
+        bool TryReadObsKey(string filePath, string key, out string value);
+        bool WriteObsKey(string filePath, string key, string value, bool dryRun, out string error);
     }
 
     public interface IOptimizationRule

@@ -54,7 +54,8 @@ namespace Eve.Tests
                         new DisplayDeviceInfo { Name = "HDMI-1", Width = 1920, Height = 1080, RefreshHz = 75, IsPrimary = false }
                     },
                     Drives = new List<StorageInfo> { new StorageInfo { DriveLetter = "C", MediaType = "SSD", BusType = "NVMe", SizeGB = 1000, FreeGB = 280, HealthStatus = "Healthy" } },
-                    Networks = new List<NetworkInfo> { new NetworkInfo { Name = "Ethernet", IsEthernet = true, LinkSpeed = "2.5 Gbps", RegistrySubKey = nicKey, EeeEnabled = true, RssEnabled = false } },
+                    Networks = new List<NetworkInfo> { new NetworkInfo { Name = "Ethernet", IsEthernet = true, LinkSpeed = "2.5 Gbps", RegistrySubKey = nicKey, EeeParamName = "*EEE", EeeValidated = true, RssValidated = true, EeeEnabled = true, RssEnabled = false } },
+                    DiscoveredGameExes = new List<string> { @"C:\Games\GTA5.exe", @"C:\Games\Cyberpunk2077.exe" },
                     Os = new OsInfo
                     {
                         ProductName = "Windows 11", BuildNumber = 26100, ActivePowerPlanName = "Balanced", ActivePowerPlanGuid = balGuid,
@@ -206,7 +207,8 @@ namespace Eve.Tests
                         new GpuInfo { Name = "NVIDIA GeForce RTX 3070", Vendor = "NVIDIA", NvidiaDrsPowerMode = 1, NvidiaShaderCacheMB = 0u, NvidiaLowLatencyMode = 0 }
                     },
                     Drives = new List<StorageInfo> { new StorageInfo { DriveLetter = "C", MediaType = "SSD", BusType = "NVMe", SizeGB = 1000, FreeGB = 300 } },
-                    Networks = new List<NetworkInfo> { new NetworkInfo { Name = "Ethernet", IsEthernet = true, LinkSpeed = "2.5 Gbps", RegistrySubKey = nicKey, EeeEnabled = true, RssEnabled = false } },
+                    Networks = new List<NetworkInfo> { new NetworkInfo { Name = "Ethernet", IsEthernet = true, LinkSpeed = "2.5 Gbps", RegistrySubKey = nicKey, EeeParamName = "*EEE", EeeValidated = true, RssValidated = true, EeeEnabled = true, RssEnabled = false } },
+                    DiscoveredGameExes = new List<string> { @"C:\Games\GTA5.exe", @"C:\Games\RocketLeague.exe" },
                     Os = new OsInfo
                     {
                         ProductName = "Windows 11", BuildNumber = 26100, ActivePowerPlanName = "Balanced", ActivePowerPlanGuid = balGuid,
@@ -226,7 +228,12 @@ namespace Eve.Tests
                     "debloat.redundant_overlays",
                     "net.adapter_power_saving"
                 };
-                var sess = eng.Tune(true, false);
+                var subSel = new Dictionary<string, List<string>>
+                {
+                    { "debloat.browser_background_mode", new List<string> { "chrome" } },
+                    { "gfx.nvidia_app_profiles", new List<string> { "GTA5.exe", "RocketLeague.exe" } }
+                };
+                var sess = eng.Tune(true, false, subSel);
                 bool appliedAll = sess != null && sess.Outcome == "Completed" &&
                                   mut.NvidiaDrsSettings[NvidiaDrsApi.SHADER_CACHE_SIZE_ID] == 10240u &&
                                   mut.NvidiaDrsSettings[NvidiaDrsApi.LOW_LATENCY_MODE_ID] == 1u &&

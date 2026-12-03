@@ -1034,14 +1034,32 @@ namespace Eve.Ui
             {
                 var expPanel = new StackPanel { Margin = new Thickness(26, 2, 6, 10) };
 
-                // 1. Show actionable / investigative / measurement-needed checks clearly with inline actions
+                // 1. Show actionable / investigative / measurement-needed checks grouped cleanly around meaningful outcomes
                 var prominentChecks = st.Checks.Where(c =>
                     c.Outcome == CheckOutcome.Investigate ||
                     c.Outcome == CheckOutcome.FixAvailable ||
-                    c.Outcome == CheckOutcome.MeasurementNeeded).ToList();
+                    c.Outcome == CheckOutcome.MeasurementNeeded)
+                    .OrderBy(c => c.Outcome == CheckOutcome.Investigate ? 0 : (c.Outcome == CheckOutcome.FixAvailable ? 1 : 2))
+                    .ThenBy(c => c.OutcomeGroup ?? "")
+                    .ToList();
 
+                bool showOutcomeHeaders = prominentChecks.Count(c => c.IsFix && !string.IsNullOrEmpty(c.OutcomeGroup)) >= 2;
+                string lastOutcomeGroup = null;
                 foreach (var chk in prominentChecks)
                 {
+                    if (showOutcomeHeaders && chk.IsFix && !string.IsNullOrEmpty(chk.OutcomeGroup) &&
+                        !string.Equals(lastOutcomeGroup, chk.OutcomeGroup, StringComparison.OrdinalIgnoreCase))
+                    {
+                        lastOutcomeGroup = chk.OutcomeGroup;
+                        expPanel.Children.Add(new TextBlock
+                        {
+                            Text = chk.OutcomeGroup,
+                            FontSize = 10.5,
+                            FontWeight = FontWeights.SemiBold,
+                            Foreground = BrMuted,
+                            Margin = new Thickness(2, lastOutcomeGroup == null ? 0 : 4, 0, 4)
+                        });
+                    }
                     var card = new Border
                     {
                         Background = BrSubtleTint,

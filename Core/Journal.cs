@@ -234,6 +234,7 @@ namespace Eve.Core
         static readonly Regex SafePathVal = new Regex("^[A-Za-z0-9 .:_\\\\/\\-()+&']{1,260}$", RegexOptions.Compiled);
         static readonly Regex SafeCoreParkingKey = new Regex(@"^SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\54533251-82be-4824-96c1-47b60b740d00\\0cc5b647-c1df-4637-891a-dec35c318583$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex SafeNicClassKey = new Regex(@"^SYSTEM\\CurrentControlSet\\Control\\Class\\\{4d36e972-e325-11ce-bfc1-08002be10318\}\\[0-9]{4}$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex SafeExeName = new Regex(@"^[A-Za-z0-9._\- ]{1,80}\.exe$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public static bool ValidateEntry(JournalEntry e, out string error)
         {
@@ -266,6 +267,37 @@ namespace Eve.Core
                     !NvidiaDrsApi.IsAuthorizedSettingAndValue(settingId, prevV) ||
                     !NvidiaDrsApi.IsAuthorizedSettingAndValue(settingId, newV))
                 { error = "Invalid NVAPI DRS setting value in recovery entry."; return false; }
+                return true;
+            }
+
+            if (e.OpKind == "NvapiAppDrs")
+            {
+                if (!e.RuleId.Equals("gfx.nvidia_app_profiles", StringComparison.OrdinalIgnoreCase) || !SafeExeName.IsMatch(e.ValueName ?? ""))
+                { error = "Unauthorized NVAPI per-app recovery target: " + e.RuleId + " -> " + e.ValueName; return false; }
+                uint settingId = 0;
+                bool okId =
+                    (Eq(e.SubKey, "0x1057EB71") && (settingId = NvidiaDrsApi.PREFERRED_PSTATE_ID) != 0) ||
+                    (Eq(e.SubKey, "0x00A879CF") && (settingId = NvidiaDrsApi.LOW_LATENCY_MODE_ID) != 0) ||
+                    (Eq(e.SubKey, "0x10835002") && (settingId = NvidiaDrsApi.MAX_FRAME_RATE_ID) != 0);
+                if (!okId) { error = "Unauthorized NVAPI per-app setting ID: " + e.SubKey; return false; }
+                uint newV, prevV = 0;
+                if (!uint.TryParse(e.NewPlanGuid ?? "", NumberStyles.Integer, CultureInfo.InvariantCulture, out newV) ||
+                    !NvidiaDrsApi.IsAuthorizedSettingAndValue(settingId, newV))
+                { error = "Invalid NVAPI per-app new value."; return false; }
+                if (e.ExistedBefore && (!uint.TryParse(e.PreviousPlanGuid ?? "", NumberStyles.Integer, CultureInfo.InvariantCulture, out prevV) ||
+                    !NvidiaDrsApi.IsAuthorizedSettingAndValue(settingId, prevV)))
+                { error = "Invalid NVAPI per-app original value."; return false; }
+                return true;
+            }
+
+            if (e.OpKind == "ObsConfig")
+            {
+                if (!e.RuleId.Equals("app.obs_optimization", StringComparison.OrdinalIgnoreCase))
+                { error = "Unauthorized rule for ObsConfig: " + e.RuleId; return false; }
+                if (!(Eq(e.ValueName, "RecEncoder") || Eq(e.ValueName, "SimpleOutputRecEncoder") || Eq(e.ValueName, "StreamEncoder")))
+                { error = "Unauthorized OBS key: " + e.ValueName; return false; }
+                if (string.IsNullOrWhiteSpace(e.SubKey) || !e.SubKey.EndsWith("basic.ini", StringComparison.OrdinalIgnoreCase) || e.SubKey.Contains(".."))
+                { error = "Unauthorized OBS config path: " + e.SubKey; return false; }
                 return true;
             }
 
@@ -879,6 +911,8 @@ namespace Eve.Core
         {
             if (e.OpKind == "PowerPlan") return "Power plan";
             if (e.OpKind == "NvapiDrs") return "NVIDIA DRS (" + e.SubKey + ")";
+            if (e.OpKind == "NvapiAppDrs") return "NVIDIA App Profile (" + e.ValueName + " " + e.SubKey + ")";
+            if (e.OpKind == "ObsConfig") return "OBS Studio (" + e.ValueName + ")";
             return e.Hive + "\\" + e.SubKey + "\\" + e.ValueName;
         }
 
@@ -909,6 +943,47 @@ namespace Eve.Core
                 if (!drs.SetGlobalSetting(settingId, prevV, false, out err)) { e.Error = "Could not restore NVIDIA DRS setting " + e.SubKey + ": " + err; return "RollbackFailed"; }
                 uint afterDrs;
                 if (!drs.TryGetGlobalSetting(settingId, out afterDrs) || afterDrs != prevV) { e.Error = "NVIDIA DRS readback did not match original value."; return "RollbackFailed"; }
+                return "RolledBack";
+            }
+
+            if (e.OpKind == "NvapiAppDrs")
+            {
+                var drs = inner as INvidiaDrsMutator;
+                if (drs == null) { e.Error = "NVAPI DRS mutator unavailable for per-app restoration."; return "RollbackFailed"; }
+                uint settingId;
+                if (!TryParseDrsSettingId(e.SubKey, out settingId)) { e.Error = "Invalid NVAPI per-app setting ID: " + e.SubKey; return "RollbackFailed"; }
+                uint newV = uint.Parse(e.NewPlanGuid, CultureInfo.InvariantCulture);
+                uint prevV = e.ExistedBefore ? uint.Parse(e.PreviousPlanGuid, CultureInfo.InvariantCulture) : 0u;
+                bool curEx; uint curVal;
+                if (!drs.TryGetAppSetting(e.ValueName, settingId, out curEx, out curVal)) { e.Error = "Cannot read current NVIDIA per-app setting for " + e.ValueName; return "RollbackFailed"; }
+                bool atOrig = e.ExistedBefore ? (curEx && curVal == prevV) : !curEx;
+                if (atOrig) return e.Status == "Pending" ? "NotApplied" : "RolledBack";
+                if (!curEx || curVal != newV) { e.Error = "NVIDIA per-app setting for " + e.ValueName + " was modified outside EVE; not overwritten."; return "Conflict"; }
+                string err;
+                bool ok = e.ExistedBefore
+                    ? drs.SetAppSetting(e.ValueName, settingId, prevV, false, out err)
+                    : drs.DeleteAppSetting(e.ValueName, settingId, false, out err);
+                if (!ok) { e.Error = "Could not restore NVIDIA per-app setting: " + err; return "RollbackFailed"; }
+                bool afterEx; uint afterVal;
+                if (!drs.TryGetAppSetting(e.ValueName, settingId, out afterEx, out afterVal)) return "RollbackFailed";
+                bool appRestored = e.ExistedBefore ? (afterEx && afterVal == prevV) : !afterEx;
+                if (!appRestored) { e.Error = "NVIDIA per-app readback did not match original state."; return "RollbackFailed"; }
+                return "RolledBack";
+            }
+
+            if (e.OpKind == "ObsConfig")
+            {
+                var cfg = inner as IAppConfigMutator;
+                if (cfg == null) { e.Error = "OBS config mutator unavailable for restoration."; return "RollbackFailed"; }
+                string curVal;
+                if (!cfg.TryReadObsKey(e.SubKey, e.ValueName, out curVal)) { e.Error = "Cannot read current OBS key: " + e.ValueName; return "RollbackFailed"; }
+                if (string.Equals(curVal, e.OriginalEncoded, StringComparison.Ordinal)) return e.Status == "Pending" ? "NotApplied" : "RolledBack";
+                if (!string.Equals(curVal, e.NewEncoded, StringComparison.Ordinal)) { e.Error = "OBS key " + e.ValueName + " was changed outside EVE; not overwritten."; return "Conflict"; }
+                string err;
+                if (!cfg.WriteObsKey(e.SubKey, e.ValueName, e.OriginalEncoded, false, out err)) { e.Error = "Could not restore OBS key: " + err; return "RollbackFailed"; }
+                string afterVal;
+                if (!cfg.TryReadObsKey(e.SubKey, e.ValueName, out afterVal) || !string.Equals(afterVal, e.OriginalEncoded, StringComparison.Ordinal))
+                { e.Error = "OBS config readback did not match original value."; return "RollbackFailed"; }
                 return "RolledBack";
             }
 
@@ -967,7 +1042,7 @@ namespace Eve.Core
 
     // Wraps the real mutator. Every modification is authorized and recorded in the HMAC-signed write-ahead
     // journal BEFORE touching OS state, so an interruption halfway through never loses recovery data.
-    public class JournalingMutator : ISystemMutator, INvidiaDrsMutator
+    public class JournalingMutator : ISystemMutator, INvidiaDrsMutator, IAppConfigMutator
     {
         public ISystemMutator Inner { get; private set; }
         public JournalSessionHandle Active { get; set; }
@@ -1034,6 +1109,119 @@ namespace Eve.Core
             {
                 uint cur;
                 entry.Status = (drs.TryGetGlobalSetting(settingId, out cur) && cur == prev) ? "NotApplied" : "Applied";
+                try { session.Persist(); } catch { }
+                return false;
+            }
+            FinishApplied(session, entry);
+            return true;
+        }
+
+        public bool TryGetAppSetting(string appExeName, uint settingId, out bool existed, out uint value)
+        {
+            existed = false; value = 0;
+            var drs = Inner as INvidiaDrsMutator;
+            return drs != null && drs.TryGetAppSetting(appExeName, settingId, out existed, out value);
+        }
+
+        public bool SetAppSetting(string appExeName, uint settingId, uint value, bool dryRun, out string error)
+        {
+            var drs = Inner as INvidiaDrsMutator;
+            if (drs == null) { error = "NVAPI DRS mutator unavailable on this provider."; return false; }
+            if (dryRun) return drs.SetAppSetting(appExeName, settingId, value, true, out error);
+            var session = RequireSession();
+            bool existed; uint prev;
+            if (!drs.TryGetAppSetting(appExeName, settingId, out existed, out prev))
+            {
+                error = "Cannot inspect original NVIDIA per-app profile for " + appExeName + "; refusing unjournaled write.";
+                return false;
+            }
+            if (existed && prev == value) { error = ""; return true; }
+            var entry = new JournalEntry
+            {
+                RuleId = CurrentRuleId ?? "",
+                OpKind = "NvapiAppDrs",
+                SubKey = string.Format("0x{0:X8}", settingId),
+                ValueName = appExeName,
+                ExistedBefore = existed,
+                PreviousPlanGuid = existed ? prev.ToString(CultureInfo.InvariantCulture) : "",
+                NewPlanGuid = value.ToString(CultureInfo.InvariantCulture)
+            };
+            session.Append(entry);
+            bool ok;
+            try { ok = drs.SetAppSetting(appExeName, settingId, value, false, out error); }
+            catch
+            {
+                bool curEx; uint curVal;
+                bool unchanged = drs.TryGetAppSetting(appExeName, settingId, out curEx, out curVal) && (existed ? (curEx && curVal == prev) : !curEx);
+                entry.Status = unchanged ? "NotApplied" : "Applied";
+                try { session.Persist(); } catch { }
+                throw;
+            }
+            if (!ok)
+            {
+                bool curEx; uint curVal;
+                bool unchanged = drs.TryGetAppSetting(appExeName, settingId, out curEx, out curVal) && (existed ? (curEx && curVal == prev) : !curEx);
+                entry.Status = unchanged ? "NotApplied" : "Applied";
+                try { session.Persist(); } catch { }
+                return false;
+            }
+            FinishApplied(session, entry);
+            return true;
+        }
+
+        public bool DeleteAppSetting(string appExeName, uint settingId, bool dryRun, out string error)
+        {
+            var drs = Inner as INvidiaDrsMutator;
+            if (drs == null) { error = "NVAPI DRS mutator unavailable."; return false; }
+            return drs.DeleteAppSetting(appExeName, settingId, dryRun, out error);
+        }
+
+        public bool TryReadObsKey(string filePath, string key, out string value)
+        {
+            value = "";
+            var cfg = Inner as IAppConfigMutator;
+            return cfg != null && cfg.TryReadObsKey(filePath, key, out value);
+        }
+
+        public bool WriteObsKey(string filePath, string key, string value, bool dryRun, out string error)
+        {
+            var cfg = Inner as IAppConfigMutator;
+            if (cfg == null) { error = "OBS config mutator unavailable on this provider."; return false; }
+            if (dryRun) return cfg.WriteObsKey(filePath, key, value, true, out error);
+            var session = RequireSession();
+            string prev;
+            if (!cfg.TryReadObsKey(filePath, key, out prev))
+            {
+                error = "Cannot read original OBS key " + key + "; refusing unjournaled write.";
+                return false;
+            }
+            if (string.Equals(prev, value, StringComparison.Ordinal)) { error = ""; return true; }
+            var entry = new JournalEntry
+            {
+                RuleId = CurrentRuleId ?? "",
+                OpKind = "ObsConfig",
+                SubKey = filePath,
+                ValueName = key,
+                ExistedBefore = true,
+                OriginalKind = "String",
+                OriginalEncoded = prev,
+                NewKind = "String",
+                NewEncoded = value ?? ""
+            };
+            session.Append(entry);
+            bool ok;
+            try { ok = cfg.WriteObsKey(filePath, key, value, false, out error); }
+            catch
+            {
+                string cur;
+                entry.Status = (cfg.TryReadObsKey(filePath, key, out cur) && string.Equals(cur, prev, StringComparison.Ordinal)) ? "NotApplied" : "Applied";
+                try { session.Persist(); } catch { }
+                throw;
+            }
+            if (!ok)
+            {
+                string cur;
+                entry.Status = (cfg.TryReadObsKey(filePath, key, out cur) && string.Equals(cur, prev, StringComparison.Ordinal)) ? "NotApplied" : "Applied";
                 try { session.Persist(); } catch { }
                 return false;
             }

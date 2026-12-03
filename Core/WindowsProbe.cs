@@ -720,6 +720,7 @@ namespace Eve.Core
                 if (iniFiles.Count == 0) return;
 
                 string ini = iniFiles[0];
+                obs.BasicIniPath = ini;
                 obs.ProfileName = Path.GetFileName(Path.GetDirectoryName(ini));
                 foreach (var rawLine in File.ReadAllLines(ini))
                 {
@@ -728,7 +729,9 @@ namespace Eve.Core
                     if (eq <= 0) continue;
                     string key = line.Substring(0, eq).Trim();
                     string val = line.Substring(eq + 1).Trim();
-                    if (key.Equals("RecEncoder", StringComparison.OrdinalIgnoreCase) || key.Equals("SimpleOutputRecEncoder", StringComparison.OrdinalIgnoreCase) || key.Equals("StreamEncoder", StringComparison.OrdinalIgnoreCase))
+                    if (key.Equals("Mode", StringComparison.OrdinalIgnoreCase) && (val.Equals("Simple", StringComparison.OrdinalIgnoreCase) || val.Equals("Advanced", StringComparison.OrdinalIgnoreCase)))
+                        obs.OutputMode = val;
+                    else if (key.Equals("RecEncoder", StringComparison.OrdinalIgnoreCase) || key.Equals("SimpleOutputRecEncoder", StringComparison.OrdinalIgnoreCase) || key.Equals("StreamEncoder", StringComparison.OrdinalIgnoreCase))
                     {
                         if (obs.Encoder == "Unknown" || key.Equals("RecEncoder", StringComparison.OrdinalIgnoreCase)) obs.Encoder = val;
                     }
@@ -742,6 +745,7 @@ namespace Eve.Core
                 string encJson = Path.Combine(Path.GetDirectoryName(ini), "recordEncoder.json");
                 if (File.Exists(encJson))
                 {
+                    obs.EncoderJsonPath = encJson;
                     string txt = File.ReadAllText(encJson);
                     if (txt.IndexOf("\"rate_control\"", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
@@ -780,17 +784,28 @@ namespace Eve.Core
                             var netCfgId = nk.GetValue("NetCfgInstanceId") as string;
                             if (!string.Equals(netCfgId, interfaceId, StringComparison.OrdinalIgnoreCase)) continue;
                             info.RegistrySubKey = classBase + @"\" + sub;
-                            var eee = nk.GetValue("*EEE") ?? nk.GetValue("EEELinkAdvertisement");
+                            object eee = nk.GetValue("*EEE");
+                            string eeeParam = "*EEE";
+                            if (eee == null)
+                            {
+                                eee = nk.GetValue("EEELinkAdvertisement");
+                                if (eee != null) eeeParam = "EEELinkAdvertisement";
+                            }
                             if (eee != null)
                             {
+                                info.EeeParamName = eeeParam;
                                 string s = eee.ToString().Trim();
                                 info.EeeEnabled = (s != "0");
+                                using (var ek = nk.OpenSubKey(@"Ndi\params\" + eeeParam + @"\enum"))
+                                    info.EeeValidated = (ek != null && ek.GetValue("0") != null);
                             }
                             var rss = nk.GetValue("*RSS");
                             if (rss != null)
                             {
                                 string s = rss.ToString().Trim();
                                 info.RssEnabled = (s == "1");
+                                using (var rk = nk.OpenSubKey(@"Ndi\params\*RSS\enum"))
+                                    info.RssValidated = (rk != null && rk.GetValue("1") != null);
                             }
                             return;
                         }
@@ -817,7 +832,7 @@ namespace Eve.Core
         }
     }
 
-    public class WindowsSystemMutator : ISystemMutator, INvidiaDrsMutator
+    public class WindowsSystemMutator : ISystemMutator, INvidiaDrsMutator, IAppConfigMutator
     {
         public bool IsSimulationOnly { get { return false; } }
 
@@ -840,6 +855,86 @@ namespace Eve.Core
         public bool SetGlobalSetting(uint settingId, uint value, bool dryRun, out string error)
         {
             return NvidiaDrsApi.TrySetGlobalSetting(settingId, value, dryRun, out error);
+        }
+
+        public bool TryGetAppSetting(string appExeName, uint settingId, out bool existed, out uint value)
+        {
+            return NvidiaDrsApi.TryReadAppSetting(appExeName, settingId, out existed, out value);
+        }
+
+        public bool SetAppSetting(string appExeName, uint settingId, uint value, bool dryRun, out string error)
+        {
+            return NvidiaDrsApi.TrySetAppSetting(appExeName, settingId, value, dryRun, out error);
+        }
+
+        public bool DeleteAppSetting(string appExeName, uint settingId, bool dryRun, out string error)
+        {
+            return NvidiaDrsApi.TryDeleteAppSetting(appExeName, settingId, dryRun, out error);
+        }
+
+        public static bool IsAuthorizedObsProfilePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            try
+            {
+                string full = Path.GetFullPath(path);
+                if (full.Contains("..")) return false;
+                string fileName = Path.GetFileName(full);
+                if (!string.Equals(fileName, "basic.ini", StringComparison.OrdinalIgnoreCase)) return false;
+                string appData = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "obs-studio", "basic", "profiles"));
+                return full.StartsWith(appData + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        public bool TryReadObsKey(string filePath, string key, out string value)
+        {
+            value = "";
+            if (!IsAuthorizedObsProfilePath(filePath) || string.IsNullOrWhiteSpace(key) || !File.Exists(filePath)) return false;
+            try
+            {
+                foreach (var raw in File.ReadAllLines(filePath))
+                {
+                    int eq = raw.IndexOf('=');
+                    if (eq <= 0) continue;
+                    if (raw.Substring(0, eq).Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        value = raw.Substring(eq + 1).Trim();
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public bool WriteObsKey(string filePath, string key, string value, bool dryRun, out string error)
+        {
+            error = "";
+            if (!IsAuthorizedObsProfilePath(filePath)) { error = "Rejected unauthorized OBS config path."; return false; }
+            if (string.IsNullOrWhiteSpace(key) || !File.Exists(filePath)) { error = "OBS profile file not found."; return false; }
+            if (dryRun) return true;
+            try
+            {
+                var lines = File.ReadAllLines(filePath).ToList();
+                bool replaced = false;
+                for (int i = 0; i < lines.Count; i++)
+                {
+                    int eq = lines[i].IndexOf('=');
+                    if (eq > 0 && lines[i].Substring(0, eq).Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        lines[i] = key + "=" + (value ?? "");
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) { error = "OBS key not found in basic.ini: " + key; return false; }
+                string tmp = filePath + ".eve.tmp";
+                File.WriteAllLines(tmp, lines.ToArray(), new System.Text.UTF8Encoding(false));
+                File.Replace(tmp, filePath, filePath + ".eve.bak", true);
+                return true;
+            }
+            catch (Exception ex) { error = "Could not update OBS basic.ini: " + ex.Message; return false; }
         }
         public bool IsElevated
         {

@@ -143,6 +143,19 @@ namespace Eve.Core
         public int L3CacheKB = 0;
         public int MaxClockMHz = 0;
         public double? UtilizationPct = null;
+
+        [ScriptIgnore]
+        public bool IsDualCcdX3D
+        {
+            get
+            {
+                string n = Name ?? "";
+                return n.IndexOf("7900X3D", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                       n.IndexOf("7950X3D", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                       n.IndexOf("9900X3D", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                       n.IndexOf("9950X3D", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+        }
     }
 
     public class GpuInfo
@@ -222,6 +235,9 @@ namespace Eve.Core
         public bool IsEthernet = false;
         public string LinkSpeed = "Unknown";
         public string RegistrySubKey = ""; // HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-...}\00xx (stripped on export)
+        public string EeeParamName = "*EEE"; // Adapter-specific NDI parameter name (*EEE or EEELinkAdvertisement)
+        public bool EeeValidated = false;  // True only when Ndi\params\<EeeParamName>\enum confirms "0" is supported
+        public bool RssValidated = false;  // True only when Ndi\params\*RSS\enum confirms "1" is supported
         public bool? EeeEnabled = null;    // Energy-Efficient Ethernet (*EEE / EEELinkAdvertisement)
         public bool? RssEnabled = null;    // Receive Side Scaling (*RSS)
     }
@@ -252,6 +268,9 @@ namespace Eve.Core
     {
         public bool IsInstalled = false;
         public string ProfileName = "";
+        public string BasicIniPath = "";       // Stripped on anonymization
+        public string EncoderJsonPath = "";    // Stripped on anonymization
+        public string OutputMode = "Unknown";
         public string Encoder = "Unknown";
         public string Preset = "Unknown";
         public string RateControl = "Unknown";
@@ -411,6 +430,7 @@ namespace Eve.Core
         public bool IsAcknowledgedExpected = false;
         public bool IsDismissedByUser = false;
         public string TrustBadge = ""; // Concise indicator e.g. "Reversible · Verified config" or "Reversible · Experimental"
+        public string OutcomeGroup = ""; // Natural-language outcome grouping e.g. "Improve gaming responsiveness"
     }
 
     public enum InvestigationOutcomeKind
@@ -547,6 +567,8 @@ namespace Eve.Core
         public SystemCapabilities Capabilities;
         public Dictionary<string, SystemFact> Facts = new Dictionary<string, SystemFact>(StringComparer.OrdinalIgnoreCase);
         public List<CortexHypothesis> Hypotheses = new List<CortexHypothesis>();
+        public List<PerformanceProblemDiagnosis> ProblemDiagnoses = new List<PerformanceProblemDiagnosis>();
+        public List<WorkloadCharacteristic> WorkloadProfiles = new List<WorkloadCharacteristic>();
         public List<TriageStageRecord> Stages = new List<TriageStageRecord>();
         public List<InvestigationResult> Investigations = new List<InvestigationResult>();
         public List<WorkloadCaptureSession> WorkloadSessions = new List<WorkloadCaptureSession>();

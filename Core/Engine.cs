@@ -311,6 +311,8 @@ namespace Eve.Core
             EveCortex.PopulateFactGraph(model);
             // Real captured workload evidence (never synthetic) is available to rules that require measurement
             model.WorkloadSessions.AddRange(State.WorkloadBaselines.Where(w => w.IsValidForComparison));
+            model.WorkloadProfiles = WorkloadClassifier.Classify(model.Capabilities);
+            model.ProblemDiagnoses = PerformanceDiagnosisEngine.Diagnose(model);
             LastModel = model;
             var report = EvaluateModelStages(model, mode, onStageUpdate);
             sw.Stop();
@@ -489,6 +491,7 @@ namespace Eve.Core
                         CanIgnore = !isCritical,
                         IsIgnoredByUser = ev.ExcludedByUser && !isExpected,
                         TrustBadge = trustBadge,
+                        OutcomeGroup = NormalizeOutcomeGroup(r.Meta.OutcomeGroup, r.Meta.StageNumber),
                         SubItems = ev.SubItems ?? new List<SelectableSubItem>()
                     };
                     stage.Checks.Add(chk);
@@ -684,6 +687,19 @@ namespace Eve.Core
                 LastVerification = State.LastVerification,
                 LastVerificationSummary = State.LastVerificationSummary
             };
+        }
+
+        static string NormalizeOutcomeGroup(string raw, int stageNumber)
+        {
+            string s = (raw ?? "").ToLowerInvariant();
+            if (s.Contains("latency") || s.Contains("responsive") || s.Contains("gaming")) return "Improve gaming responsiveness";
+            if (s.Contains("pacing") || s.Contains("frame") || s.Contains("smooth")) return "Improve frame pacing";
+            if (s.Contains("power") || s.Contains("graphic") || s.Contains("efficiency")) return "Reduce unnecessary graphics overhead";
+            if (s.Contains("background") || s.Contains("overhead") || s.Contains("debloat")) return "Reduce background contention";
+            if (stageNumber == 3) return "Reduce unnecessary graphics overhead";
+            if (stageNumber == 5) return "Reduce background contention";
+            if (stageNumber == 7) return "Improve gaming responsiveness";
+            return "Improve system efficiency";
         }
 
         // Coverage integrity invariant measured against the independent CoverageRegistry contract!
