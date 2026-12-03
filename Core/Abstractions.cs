@@ -1,0 +1,66 @@
+using System;
+using System.Collections.Generic;
+using Microsoft.Win32;
+
+namespace Eve.Core
+{
+    public interface ISensorProvider
+    {
+        string Name { get; }
+        string VendorScope { get; } // "Windows", "NVIDIA", "AMD", "Intel"
+        bool IsRelevantFor(SystemCapabilities cap);
+        List<SensorReading> ReadSensors(SystemCapabilities cap);
+    }
+
+    public interface IWorkloadMonitor
+    {
+        bool IsAvailable { get; }
+        string BinaryPath { get; }
+        WorkloadCaptureSession CaptureProcess(string processName, int durationSeconds, SystemCapabilities context, string qualityContext, out string error);
+    }
+
+    public interface ISystemProbe
+    {
+        string ProviderKind { get; } // "Live", "Simulation", "SnapshotReplay", "MockOS"
+        SystemCapabilities Discover();
+        PerformanceBaseline CaptureBaseline();
+    }
+
+    public interface ISystemMutator
+    {
+        bool IsElevated { get; }
+        bool IsSimulationOnly { get; }
+        bool TryReadRegistry(RegistryHive hive, string subKey, string valueName, out object value, out RegistryValueKind kind);
+        RegistryChangeRecord WriteRegistry(RegistryHive hive, string subKey, string valueName, object value, RegistryValueKind kind, bool dryRun);
+        RegistryChangeRecord DeleteRegistry(RegistryHive hive, string subKey, string valueName, bool dryRun);
+        bool RollbackRegistry(RegistryChangeRecord change);
+        bool SetPowerPlan(string planGuid, bool dryRun, out string error);
+    }
+
+    public interface IOptimizationRule
+    {
+        RuleMetadata Meta { get; }
+        bool IsApplicable(SystemIntelligenceModel model, out string reason);
+        RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser);
+        RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun);
+        VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after);
+    }
+
+    // Optional bounded advisor interface for EVE Cortex experiments.
+    // The core engine MUST operate 100% deterministically without any ICortexAdvisor attached.
+    public class CortexAdvisorSuggestion
+    {
+        public string ProposedHypothesisTitle;
+        public string Explanation;
+        public List<string> SuggestedRuleIds = new List<string>();
+        public List<string> SuggestedInvestigations = new List<string>();
+        public long LatencyMs;
+        public double PeakMemoryMB;
+    }
+
+    public interface ICortexAdvisor
+    {
+        string ModelName { get; }
+        CortexAdvisorSuggestion Advise(SystemIntelligenceModel model, IEnumerable<string> allowedRuleIds, IEnumerable<string> allowedInvestigations);
+    }
+}

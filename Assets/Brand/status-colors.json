@@ -1,0 +1,30 @@
+{
+  "standby": {
+    "dark": "#A0ADB9",
+    "light": "#596674"
+  },
+  "investigating": {
+    "dark": "#709EFF",
+    "light": "#315CC2"
+  },
+  "improvements": {
+    "dark": "#BB9AFA",
+    "light": "#7545B8"
+  },
+  "tuning": {
+    "dark": "#49D6EE",
+    "light": "#007E95"
+  },
+  "verified": {
+    "dark": "#72DFC1",
+    "light": "#147D65"
+  },
+  "attention": {
+    "dark": "#F1BD69",
+    "light": "#94600F"
+  },
+  "failed": {
+    "dark": "#F07785",
+    "light": "#B3374B"
+  }
+}

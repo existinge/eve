@@ -1,0 +1,699 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Management;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using Microsoft.Win32;
+
+namespace Eve.Core
+{
+    public class WindowsSystemProbe : ISystemProbe
+    {
+        public string ProviderKind { get { return "Live"; } }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+        struct DEVMODE
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+            public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+            public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+            public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+            public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+        static extern bool EnumDisplaySettings(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public int BatteryLifeTime;
+            public int BatteryFullLifeTime;
+        }
+
+        [DllImport("kernel32.dll")]
+        static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+        static object ReadReg(RegistryHive hive, string subKey, string name)
+        {
+            try
+            {
+                using (var b = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
+                using (var k = b.OpenSubKey(subKey))
+                    return k != null ? k.GetValue(name) : null;
+            }
+            catch { return null; }
+        }
+
+        static string RunHidden(string exe, string args, int timeoutMs = 2500)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(exe, args)
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    CreateNoWindow = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    string o = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(timeoutMs);
+                    return o.Trim();
+                }
+            }
+            catch { return ""; }
+        }
+
+        static bool IsElevatedProcess()
+        {
+            try
+            {
+                using (var id = WindowsIdentity.GetCurrent())
+                    return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        static bool? CheckActiveGpuMsiCore(string vendorHex)
+        {
+            try
+            {
+                using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (var pci = b.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\PCI"))
+                {
+                    if (pci == null) return null;
+                    bool foundDisplay = false;
+                    foreach (var dev in pci.GetSubKeyNames())
+                    {
+                        if (!dev.StartsWith(vendorHex, StringComparison.OrdinalIgnoreCase)) continue;
+                        using (var devKey = pci.OpenSubKey(dev))
+                        {
+                            if (devKey == null) continue;
+                            foreach (var inst in devKey.GetSubKeyNames())
+                            {
+                                using (var instKey = devKey.OpenSubKey(inst))
+                                {
+                                    if (instKey == null) continue;
+                                    var cls = instKey.GetValue("Class") as string;
+                                    var svc = instKey.GetValue("Service") as string;
+                                    if (!string.Equals(cls, "Display", StringComparison.OrdinalIgnoreCase) &&
+                                        !string.Equals(svc, "nvlddmkm", StringComparison.OrdinalIgnoreCase) &&
+                                        !string.Equals(svc, "amdwddmg", StringComparison.OrdinalIgnoreCase))
+                                        continue;
+                                    foundDisplay = true;
+                                    using (var aff = instKey.OpenSubKey(@"Device Parameters\Interrupt Management\Affinity Policy"))
+                                    {
+                                        if (aff == null) continue;
+                                        var pol = aff.GetValue("DevicePolicy");
+                                        var mask = aff.GetValue("AssignmentSetOverride") as byte[];
+                                        if (pol is int && (int)pol == 4 && mask != null && mask.Length > 0 && mask[0] > 1)
+                                            return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return foundDisplay ? (bool?)false : null;
+                }
+            }
+            catch { return null; }
+        }
+
+        public SystemCapabilities Discover()
+        {
+            var cap = new SystemCapabilities { CapturedAt = DateTime.UtcNow };
+
+            // Form factor & battery
+            try
+            {
+                SYSTEM_POWER_STATUS sps;
+                if (GetSystemPowerStatus(out sps))
+                {
+                    bool hasBattery = (sps.BatteryFlag & 128) == 0 && sps.BatteryFlag != 255;
+                    cap.FormFactor = hasBattery ? FormFactor.Laptop : FormFactor.Desktop;
+                    cap.OnBatteryPower = hasBattery && sps.ACLineStatus == 0;
+                }
+            }
+            catch { cap.FormFactor = FormFactor.Unknown; }
+
+            // Memory
+            try
+            {
+                var ms = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX)) };
+                if (GlobalMemoryStatusEx(ref ms))
+                {
+                    cap.TotalRamGB = Math.Round(ms.ullTotalPhys / 1073741824.0, 1);
+                    cap.AvailableRamGB = Math.Round(ms.ullAvailPhys / 1073741824.0, 1);
+                }
+            }
+            catch { }
+
+            // CPU via WMI
+            try
+            {
+                using (var s = new ManagementObjectSearcher("SELECT Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, L3CacheSize, MaxClockSpeed FROM Win32_Processor"))
+                foreach (ManagementObject o in s.Get())
+                {
+                    cap.Cpu.Name = (o["Name"] ?? "Unknown").ToString().Trim();
+                    string mfg = (o["Manufacturer"] ?? "").ToString();
+                    cap.Cpu.Vendor = mfg.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 ? "AMD"
+                        : (mfg.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0 ? "Intel" : "Unknown");
+                    cap.Cpu.PhysicalCores = Convert.ToInt32(o["NumberOfCores"] ?? 0);
+                    cap.Cpu.LogicalThreads = Convert.ToInt32(o["NumberOfLogicalProcessors"] ?? 0);
+                    cap.Cpu.HasSmt = cap.Cpu.LogicalThreads > cap.Cpu.PhysicalCores;
+                    cap.Cpu.L3CacheKB = Convert.ToInt32(o["L3CacheSize"] ?? 0);
+                    cap.Cpu.MaxClockMHz = Convert.ToInt32(o["MaxClockSpeed"] ?? 0);
+                    cap.Cpu.IsHybrid = cap.Cpu.Vendor == "Intel" && cap.Cpu.Name.IndexOf("12", StringComparison.Ordinal) >= 0 ||
+                                       (cap.Cpu.Vendor == "Intel" && (cap.Cpu.Name.Contains("13th") || cap.Cpu.Name.Contains("14th") || cap.Cpu.Name.Contains("Ultra")));
+                    break;
+                }
+            }
+            catch { }
+
+            // RAM speed via WMI
+            try
+            {
+                using (var s = new ManagementObjectSearcher("SELECT ConfiguredClockSpeed FROM Win32_PhysicalMemory"))
+                foreach (ManagementObject o in s.Get())
+                {
+                    int spd = Convert.ToInt32(o["ConfiguredClockSpeed"] ?? 0);
+                    if (spd > 0) { cap.RamSpeedMHz = spd; break; }
+                }
+            }
+            catch { }
+
+            // GPUs via WMI + optional nvidia-smi telemetry
+            try
+            {
+                using (var s = new ManagementObjectSearcher("SELECT Name, DriverVersion, AdapterCompatibility FROM Win32_VideoController"))
+                foreach (ManagementObject o in s.Get())
+                {
+                    string name = (o["Name"] ?? "Unknown").ToString().Trim();
+                    string compat = (o["AdapterCompatibility"] ?? "").ToString();
+                    string vendor = name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0 ? "NVIDIA"
+                        : (name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0 ? "AMD"
+                        : (name.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0 ? "Intel" : "Unknown"));
+                    bool isIgpu = (vendor == "Intel" && !name.Contains("Arc")) ||
+                                  (vendor == "AMD" && (name.Equals("AMD Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase) || name.Contains("Vega 8") || name.Contains("780M")));
+                    var g = new GpuInfo
+                    {
+                        Name = name,
+                        Vendor = vendor,
+                        DriverVersion = (o["DriverVersion"] ?? "Unknown").ToString(),
+                        IsIntegrated = isIgpu,
+                        MsiCustomAffinity = vendor == "NVIDIA" ? CheckActiveGpuMsiCore("VEN_10DE") : (vendor == "AMD" ? CheckActiveGpuMsiCore("VEN_1002") : null)
+                    };
+                    cap.Gpus.Add(g);
+                }
+            }
+            catch { }
+
+            // Enrich NVIDIA PCIe link & driver version when present, then run capability-driven vendor-independent SensorHub
+            var nvGpu = cap.Gpus.FirstOrDefault(g => g.Vendor == "NVIDIA");
+            if (nvGpu != null)
+            {
+                string rawPcie = RunHidden("nvidia-smi", "--query-gpu=driver_version,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader,nounits");
+                if (!string.IsNullOrEmpty(rawPcie))
+                {
+                    var p = rawPcie.Split(',').Select(x => x.Trim()).ToArray();
+                    if (p.Length >= 3)
+                    {
+                        nvGpu.DriverVersion = p[0];
+                        int iv;
+                        if (int.TryParse(p[1], out iv)) nvGpu.PcieGenCurrent = iv;
+                        if (int.TryParse(p[2], out iv)) nvGpu.PcieWidthCurrent = iv;
+                    }
+                }
+            }
+
+            // Collect only relevant capability-driven sensor providers (Windows GPU Engine + NVIDIA/AMD/Intel as applicable)
+            SensorHub.CollectRelevant(cap);
+
+            if (cap.PrimaryGpu != null && (cap.PrimaryGpu.IsThermallyThrottled == true || (cap.PrimaryGpu.TempC.HasValue && cap.PrimaryGpu.TempC.Value >= 83.0)))
+                cap.IsThermallyConstrained = true;
+
+            // Displays
+            try
+            {
+                foreach (var scr in System.Windows.Forms.Screen.AllScreens)
+                {
+                    var dm = new DEVMODE { dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)) };
+                    if (EnumDisplaySettings(scr.DeviceName, -1, ref dm))
+                    {
+                        cap.Displays.Add(new DisplayDeviceInfo
+                        {
+                            Name = scr.DeviceName.Replace(@"\\.\", ""),
+                            Width = dm.dmPelsWidth,
+                            Height = dm.dmPelsHeight,
+                            RefreshHz = dm.dmDisplayFrequency,
+                            IsPrimary = scr.Primary
+                        });
+                    }
+                }
+                cap.Displays = cap.Displays.OrderByDescending(d => d.IsPrimary).ToList();
+            }
+            catch { }
+
+            // Storage
+            try
+            {
+                foreach (var di in DriveInfo.GetDrives().Where(d => d.IsReady && d.DriveType == DriveType.Fixed))
+                {
+                    cap.Drives.Add(new StorageInfo
+                    {
+                        DriveLetter = di.Name.Substring(0, 1),
+                        SizeGB = Math.Round(di.TotalSize / 1073741824.0, 1),
+                        FreeGB = Math.Round(di.AvailableFreeSpace / 1073741824.0, 1),
+                        MediaType = "Fixed",
+                        HealthStatus = "Healthy"
+                    });
+                }
+            }
+            catch { }
+
+            // Active network interfaces (fast managed API, zero WMI overhead)
+            try
+            {
+                foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Tunnel) continue;
+                    bool isEth = ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Ethernet ||
+                                 ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.GigabitEthernet ||
+                                 ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.FastEthernetT;
+                    string spd = ni.Speed >= 1000000000 ? (Math.Round(ni.Speed / 1e9, 1) + " Gbps") : (Math.Round(ni.Speed / 1e6, 0) + " Mbps");
+                    cap.Networks.Add(new NetworkInfo
+                    {
+                        Name = ni.Name,
+                        Description = ni.Description,
+                        IsEthernet = isEth,
+                        LinkSpeed = spd
+                    });
+                }
+            }
+            catch { }
+
+            // OS & Registry state
+            cap.Os.IsElevated = IsElevatedProcess();
+            cap.Os.BuildNumber = Environment.OSVersion.Version.Build;
+            var activeGuid = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes", "ActivePowerScheme") as string;
+            cap.Os.ActivePowerPlanGuid = activeGuid ?? "";
+            if (!string.IsNullOrEmpty(activeGuid))
+            {
+                var fn = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\" + activeGuid, "FriendlyName") as string;
+                if (fn != null && fn.Contains(",")) fn = fn.Substring(fn.LastIndexOf(',') + 1);
+                cap.Os.ActivePowerPlanName = !string.IsNullOrEmpty(fn) ? fn : activeGuid;
+            }
+
+            var hvci = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled");
+            cap.Os.HvciEnabled = hvci is int ? ((int)hvci == 1) : (bool?)null;
+
+            var gm = ReadReg(RegistryHive.CurrentUser, @"Software\Microsoft\GameBar", "AllowAutoGameMode");
+            cap.Os.GameModeEnabled = gm is int ? ((int)gm == 1) : (bool?)null;
+
+            var dvr = ReadReg(RegistryHive.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled");
+            cap.Os.GameDvrEnabled = dvr is int ? ((int)dvr == 1) : (bool?)null;
+
+            var hags = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode");
+            cap.Os.HagsEnabled = hags is int ? ((int)hags == 2) : (bool?)null;
+
+            var mpo = ReadReg(RegistryHive.LocalMachine, @"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode");
+            cap.Os.MpoDisabled = mpo is int ? ((int)mpo == 5) : (bool?)null;
+
+            var pt = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff");
+            cap.Os.PowerThrottlingOff = pt is int ? ((int)pt == 1) : (bool?)null;
+
+            var gtr = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "GlobalTimerResolutionRequests");
+            cap.Os.GlobalTimerRes = gtr is int ? ((int)gtr == 1) : (bool?)null;
+
+            var sm = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Services\SysMain", "Start");
+            cap.Os.SysMainDisabled = sm is int ? ((int)sm == 4) : (bool?)null;
+
+            var dt = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Services\DiagTrack", "Start");
+            cap.Os.DiagTrackDisabled = dt is int ? ((int)dt == 4) : (bool?)null;
+
+            // DirectX UserGpuPreferences
+            try
+            {
+                using (var k = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64).OpenSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences"))
+                    if (k != null)
+                        foreach (var vn in k.GetValueNames())
+                        {
+                            var val = k.GetValue(vn) as string;
+                            if (!string.IsNullOrEmpty(val)) cap.DirectXFlipPreferences[vn] = val;
+                        }
+            }
+            catch { }
+
+            // Audio APO
+            try
+            {
+                using (var k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(@"SOFTWARE\EqualizerAPO\Child APOs"))
+                    if (k != null) cap.Audio.EqualizerApoHooks = k.GetSubKeyNames().Length;
+            }
+            catch { }
+
+            // Running processes + aggregated RAM footprint (for memory pressure attribution)
+            try
+            {
+                var allProcs = Process.GetProcesses();
+                var memMap = new Dictionary<string, ProcessMemoryGroup>(StringComparer.OrdinalIgnoreCase);
+                foreach (var p in allProcs)
+                {
+                    try
+                    {
+                        string pn = p.ProcessName;
+                        double mb = p.WorkingSet64 / (1024.0 * 1024.0);
+                        ProcessMemoryGroup grp;
+                        if (!memMap.TryGetValue(pn, out grp))
+                        {
+                            grp = new ProcessMemoryGroup { ProcessName = pn };
+                            memMap[pn] = grp;
+                        }
+                        grp.InstanceCount++;
+                        grp.TotalWorkingSetMB += mb;
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+                cap.RunningProcesses = memMap.Keys.ToList();
+                cap.TopMemoryProcesses = memMap.Values
+                    .OrderByDescending(g => g.TotalWorkingSetMB)
+                    .Take(8)
+                    .Select(g => new ProcessMemoryGroup { ProcessName = g.ProcessName, InstanceCount = g.InstanceCount, TotalWorkingSetMB = Math.Round(g.TotalWorkingSetMB, 1) })
+                    .ToList();
+            }
+            catch { }
+
+            // Startup entries (basename + category only; never stores full personal paths)
+            ReadStartupEntries(RegistryHive.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "HKCU", cap.StartupEntries);
+            ReadStartupEntries(RegistryHive.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "HKLM", cap.StartupEntries);
+
+            // OBS Studio configuration inspection (read-only, never reads stream keys or personal paths)
+            InspectObsConfig(cap.ObsConfig);
+
+            cap.MachineFingerprint = string.Format("{0}|{1}|{2}GB", cap.Cpu.Name, cap.PrimaryGpu != null ? cap.PrimaryGpu.Name : "NoGPU", cap.TotalRamGB);
+            return cap;
+        }
+
+        static void ReadStartupEntries(RegistryHive hive, string subKey, string scope, List<StartupEntryInfo> target)
+        {
+            try
+            {
+                using (var b = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
+                using (var k = b.OpenSubKey(subKey))
+                {
+                    if (k == null) return;
+                    foreach (var name in k.GetValueNames())
+                    {
+                        var val = k.GetValue(name) as string;
+                        if (string.IsNullOrWhiteSpace(val)) continue;
+                        string exe = ExtractExeBasename(val);
+                        target.Add(new StartupEntryInfo
+                        {
+                            Name = name,
+                            ExecutableName = exe,
+                            Scope = scope,
+                            Category = ClassifyStartup(name, exe)
+                        });
+                    }
+                }
+            }
+            catch { }
+        }
+
+        static string ExtractExeBasename(string cmdLine)
+        {
+            string s = cmdLine.Trim();
+            if (s.StartsWith("\""))
+            {
+                int end = s.IndexOf('"', 1);
+                if (end > 1) s = s.Substring(1, end - 1);
+            }
+            else
+            {
+                int sp = s.IndexOf(' ');
+                if (sp > 0) s = s.Substring(0, sp);
+            }
+            try { return Path.GetFileName(s); } catch { return s; }
+        }
+
+        static string ClassifyStartup(string name, string exe)
+        {
+            string joined = (name + " " + exe).ToLowerInvariant();
+            if (joined.Contains("steam") || joined.Contains("epic") || joined.Contains("eadesktop") || joined.Contains("riot") || joined.Contains("battle.net") || joined.Contains("ubisoft") || joined.Contains("gog"))
+                return "Launcher";
+            if (joined.Contains("icue") || joined.Contains("razer") || joined.Contains("synapse") || joined.Contains("lghub") || joined.Contains("armoury") || joined.Contains("dragoncenter") || joined.Contains("nzxt") || joined.Contains("steelseries"))
+                return "OEM";
+            if (joined.Contains("onedrive") || joined.Contains("dropbox") || joined.Contains("googledrive"))
+                return "CloudSync";
+            if (joined.Contains("discord") || joined.Contains("medal") || joined.Contains("overwolf") || joined.Contains("obs"))
+                return "Overlay";
+            return "Other";
+        }
+
+        static void InspectObsConfig(ObsConfigInfo obs)
+        {
+            try
+            {
+                string profilesDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "obs-studio", "basic", "profiles");
+                if (!Directory.Exists(profilesDir)) return;
+                obs.IsInstalled = true;
+                var iniFiles = Directory.GetFiles(profilesDir, "basic.ini", SearchOption.AllDirectories)
+                    .OrderByDescending(File.GetLastWriteTimeUtc)
+                    .ToList();
+                if (iniFiles.Count == 0) return;
+
+                string ini = iniFiles[0];
+                obs.ProfileName = Path.GetFileName(Path.GetDirectoryName(ini));
+                foreach (var rawLine in File.ReadAllLines(ini))
+                {
+                    string line = rawLine.Trim();
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string key = line.Substring(0, eq).Trim();
+                    string val = line.Substring(eq + 1).Trim();
+                    if (key.Equals("RecEncoder", StringComparison.OrdinalIgnoreCase) || key.Equals("SimpleOutputRecEncoder", StringComparison.OrdinalIgnoreCase) || key.Equals("StreamEncoder", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (obs.Encoder == "Unknown" || key.Equals("RecEncoder", StringComparison.OrdinalIgnoreCase)) obs.Encoder = val;
+                    }
+                    else if (key.Equals("RecRB", StringComparison.OrdinalIgnoreCase))
+                    {
+                        obs.ReplayBufferEnabled = val.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+
+                // Also check recordEncoder.json if present for NVENC preset / rate_control / lookahead
+                string encJson = Path.Combine(Path.GetDirectoryName(ini), "recordEncoder.json");
+                if (File.Exists(encJson))
+                {
+                    string txt = File.ReadAllText(encJson);
+                    if (txt.IndexOf("\"rate_control\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (txt.IndexOf("CQP", StringComparison.OrdinalIgnoreCase) >= 0) obs.RateControl = "CQP";
+                        else if (txt.IndexOf("CBR", StringComparison.OrdinalIgnoreCase) >= 0) obs.RateControl = "CBR";
+                        else if (txt.IndexOf("VBR", StringComparison.OrdinalIgnoreCase) >= 0) obs.RateControl = "VBR";
+                    }
+                    for (int p = 1; p <= 7; p++)
+                        if (txt.IndexOf("\"p" + p + "\"", StringComparison.OrdinalIgnoreCase) >= 0) obs.Preset = "P" + p;
+                    if (txt.IndexOf("\"lookahead\":true", StringComparison.OrdinalIgnoreCase) >= 0 || txt.IndexOf("\"lookahead\": true", StringComparison.OrdinalIgnoreCase) >= 0)
+                        obs.Lookahead = true;
+                    else if (txt.IndexOf("\"lookahead\":false", StringComparison.OrdinalIgnoreCase) >= 0 || txt.IndexOf("\"lookahead\": false", StringComparison.OrdinalIgnoreCase) >= 0)
+                        obs.Lookahead = false;
+                }
+            }
+            catch { }
+        }
+
+        public PerformanceBaseline CaptureBaseline()
+        {
+            var cap = Discover();
+            var g = cap.PrimaryGpu;
+            return new PerformanceBaseline
+            {
+                CapturedAtUtc = DateTime.UtcNow,
+                GpuTempC = g != null ? g.TempC : null,
+                GpuPowerW = g != null ? g.PowerDrawW : null,
+                GpuClockMHz = g != null ? g.ClockMHz : null,
+                GpuUtilPct = g != null ? g.UtilPct : null,
+                AvailableRamGB = cap.AvailableRamGB,
+                BackgroundProcessCount = cap.RunningProcesses.Count
+            };
+        }
+    }
+
+    public class WindowsSystemMutator : ISystemMutator
+    {
+        public bool IsSimulationOnly { get { return false; } }
+        public bool IsElevated
+        {
+            get
+            {
+                try
+                {
+                    using (var id = WindowsIdentity.GetCurrent())
+                        return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+                }
+                catch { return false; }
+            }
+        }
+
+        public bool TryReadRegistry(RegistryHive hive, string subKey, string valueName, out object value, out RegistryValueKind kind)
+        {
+            value = null;
+            kind = RegistryValueKind.Unknown;
+            try
+            {
+                using (var b = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
+                using (var k = b.OpenSubKey(subKey))
+                {
+                    if (k == null) return false;
+                    value = k.GetValue(valueName);
+                    if (value == null) return false;
+                    kind = k.GetValueKind(valueName);
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        public RegistryChangeRecord WriteRegistry(RegistryHive hive, string subKey, string valueName, object value, RegistryValueKind kind, bool dryRun)
+        {
+            object orig;
+            RegistryValueKind origKind;
+            bool existed = TryReadRegistry(hive, subKey, valueName, out orig, out origKind);
+
+            var rec = new RegistryChangeRecord
+            {
+                Hive = hive == RegistryHive.LocalMachine ? "HKLM" : "HKCU",
+                SubKey = subKey,
+                ValueName = valueName,
+                ExistedBefore = existed,
+                OriginalValueType = existed ? origKind.ToString() : "None",
+                OriginalValue = existed && orig != null ? orig.ToString() : "",
+                NewValueType = kind.ToString(),
+                NewValue = value != null ? value.ToString() : ""
+            };
+
+            if (!dryRun)
+            {
+                using (var b = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
+                using (var k = b.CreateSubKey(subKey))
+                {
+                    if (k == null) throw new UnauthorizedAccessException("Cannot open registry key: " + subKey);
+                    k.SetValue(valueName, value, kind);
+                }
+            }
+            return rec;
+        }
+
+        public RegistryChangeRecord DeleteRegistry(RegistryHive hive, string subKey, string valueName, bool dryRun)
+        {
+            object orig;
+            RegistryValueKind origKind;
+            bool existed = TryReadRegistry(hive, subKey, valueName, out orig, out origKind);
+            var rec = new RegistryChangeRecord
+            {
+                Hive = hive == RegistryHive.LocalMachine ? "HKLM" : "HKCU",
+                SubKey = subKey,
+                ValueName = valueName,
+                ExistedBefore = existed,
+                OriginalValueType = existed ? origKind.ToString() : "None",
+                OriginalValue = existed && orig != null ? orig.ToString() : "",
+                NewValueType = "Deleted",
+                NewValue = "<DELETED>"
+            };
+            if (!dryRun && existed)
+            {
+                using (var b = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
+                using (var k = b.OpenSubKey(subKey, true))
+                {
+                    if (k == null) throw new UnauthorizedAccessException("Cannot open registry key for deletion: " + subKey);
+                    k.DeleteValue(valueName, false);
+                }
+            }
+            return rec;
+        }
+
+        public bool RollbackRegistry(RegistryChangeRecord change)
+        {
+            try
+            {
+                var hive = change.Hive == "HKLM" ? RegistryHive.LocalMachine : RegistryHive.CurrentUser;
+                using (var b = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
+                using (var k = b.OpenSubKey(change.SubKey, true))
+                {
+                    if (k == null) return false;
+                    if (!change.ExistedBefore)
+                    {
+                        k.DeleteValue(change.ValueName, false);
+                    }
+                    else
+                    {
+                        var kind = (RegistryValueKind)Enum.Parse(typeof(RegistryValueKind), change.OriginalValueType);
+                        object val = kind == RegistryValueKind.DWord ? (object)int.Parse(change.OriginalValue) : change.OriginalValue;
+                        k.SetValue(change.ValueName, val, kind);
+                    }
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        public bool SetPowerPlan(string guid, bool dryRun, out string error)
+        {
+            error = "";
+            Guid parsed;
+            if (string.IsNullOrWhiteSpace(guid) || !Guid.TryParse(guid.Trim('{', '}'), out parsed))
+            {
+                error = "Rejected invalid power scheme GUID.";
+                return false;
+            }
+            if (dryRun) return true;
+            try
+            {
+                var psi = new ProcessStartInfo("powercfg", "/setactive " + parsed.ToString("D"))
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    error = p.StandardError.ReadToEnd().Trim();
+                    p.WaitForExit(3000);
+                    return p.ExitCode == 0;
+                }
+            }
+            catch (Exception ex) { error = ex.Message; return false; }
+        }
+    }
+}

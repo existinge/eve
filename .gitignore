@@ -1,0 +1,10 @@
+# Compiled binaries (rebuilt via build.ps1)
+*.exe
+*.dll
+*.pdb
+
+# Local state & temp files
+*.log
+*.tmp
+state.json
+manifests/
