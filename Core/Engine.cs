@@ -306,6 +306,8 @@ namespace Eve.Core
 
             ResolvePendingRestart();
             model.Capabilities = _probe.Discover();
+            if (ExperimentEngine.InvalidateStaleConclusions(State, model.Capabilities) > 0)
+                SaveState();
             EveCortex.PopulateFactGraph(model);
             // Real captured workload evidence (never synthetic) is available to rules that require measurement
             model.WorkloadSessions.AddRange(State.WorkloadBaselines.Where(w => w.IsValidForComparison));
@@ -387,6 +389,16 @@ namespace Eve.Core
                 {
                     bool excl = IsRuleActivelyIgnored(r.Meta.Id, model.Capabilities);
                     var ev = r.Evaluate(model, excl);
+                    string expSuppressSummary;
+                    if (!excl && ExperimentEngine.IsSuppressedByHistory(State, r.Meta.Id, model.Capabilities, out expSuppressSummary))
+                    {
+                        ev.SuppressedByReconciliation = true;
+                        ev.SuppressionReason = expSuppressSummary;
+                        ev.AlreadyOptimal = true;
+                        ev.CheckOutcome = CheckOutcome.Passed;
+                        ev.MetricBadge = "Tested · restored";
+                        ev.CurrentStateSummary = expSuppressSummary;
+                    }
                     ev.Drift = ClassifyDrift(r, ev, model.Capabilities);
                     // Derive actionable CheckOutcome when rule returned default Passed despite !AlreadyOptimal
                     if (ev.CheckOutcome == CheckOutcome.Passed && ev.IsApplicable && !ev.AlreadyOptimal && !ev.ExcludedByUser)
@@ -398,6 +410,17 @@ namespace Eve.Core
 
                     evals.Add(ev);
                     stageEvals.Add(ev);
+
+                    var latestExp = ExperimentEngine.FindLatestForRule(State, r.Meta.Id);
+                    bool expEligible = !ev.ExcludedByUser && !ev.SuppressedByReconciliation &&
+                        (ev.CheckOutcome == CheckOutcome.FixAvailable || ev.CheckOutcome == CheckOutcome.MeasurementNeeded) &&
+                        (r.Meta.Id == "gfx.nvidia_global_power_policy" || r.Meta.Id == "cpu.timer_and_throttling" ||
+                         r.Meta.Id == "gfx.fullscreen_optimizations" || r.Meta.Id == "gfx.windowed_game_optimizations" ||
+                         r.Meta.Id == "gfx.mpo_default" || r.Meta.Id == "os.game_mode");
+                    string expProposal = expEligible
+                        ? "Test this setting in a bounded reversible trial and keep it only if efficiency or frame pacing holds."
+                        : "";
+                    string expNote = latestExp != null && !string.IsNullOrEmpty(latestExp.OutcomeSummary) ? latestExp.OutcomeSummary : "";
 
                     bool isCritical = IsCriticalSafetyFinding(r.Meta.Id, model.Capabilities);
                     string measId = "", measLbl = "";
@@ -425,6 +448,9 @@ namespace Eve.Core
                         MeasureActionId = measId,
                         MeasureActionLabel = measLbl,
                         CanMeasure = canMeas,
+                        SupportsExperiment = expEligible,
+                        ExperimentProposalText = expProposal,
+                        ExperimentOutcomeNote = expNote,
                         IsInvestigation = !ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.Investigate && !string.IsNullOrEmpty(r.Meta.InvestigationId),
                         IsFix = !ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.FixAvailable,
                         IsAutoSelected = !ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.FixAvailable && ev.Meta.Class == InterventionClass.Automatic,
@@ -1507,6 +1533,11 @@ namespace Eve.Core
                 SaveState();
                 return false;
             }
+        }
+
+        public ExperimentRecord RunExperiment(string ruleId, bool keepInconclusive = false, int sampleCount = 3, int intervalMs = 500)
+        {
+            return ExperimentEngine.RunEfficiencyExperiment(this, _probe, ruleId, sampleCount, intervalMs, keepInconclusive);
         }
 
         public string ExportPortableProfile(string filePath = null)

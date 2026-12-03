@@ -114,9 +114,10 @@ namespace Eve.Core
             }
             if (cap.RunningProcesses.Any(p => p.Equals("obs64", StringComparison.OrdinalIgnoreCase))) obsActive = true;
 
-            // 2. Deep OBS Resolution Loop: don't stop at "obs64 is running" — inspect its actual encoder config & redundancy!
+            // 2. Deep OBS Resolution Loop: preset efficiency never proves negligible actual GPU/compositor overhead!
             bool obsAlreadyEfficient = false;
             bool obsNeedsConfigTuning = false;
+            bool obsHighActualOverhead = false;
             string obsTuningAdvice = "";
             if (obsActive && cap.ObsConfig != null && cap.ObsConfig.IsInstalled)
             {
@@ -124,6 +125,7 @@ namespace Eve.Core
                 res.SupportingEvidence.Add(string.Format("OBS Profile '{0}': Encoder={1}, Preset={2}, RateControl={3}, Lookahead={4}",
                     obs.ProfileName, obs.Encoder, obs.Preset, obs.RateControl, obs.Lookahead.HasValue ? obs.Lookahead.Value.ToString() : "Unknown"));
 
+                var obsProc = activeProcs.FirstOrDefault(p => p.ProcessName.Equals("obs64", StringComparison.OrdinalIgnoreCase) || p.ProcessName.Equals("obs32", StringComparison.OrdinalIgnoreCase));
                 bool isX264 = obs.Encoder.IndexOf("x264", StringComparison.OrdinalIgnoreCase) >= 0;
                 bool isHeavyPreset = obs.Preset == "P6" || obs.Preset == "P7" || obs.Lookahead == true;
                 bool isNvencOrHw = obs.Encoder.IndexOf("nvenc", StringComparison.OrdinalIgnoreCase) >= 0 || obs.Encoder.IndexOf("amf", StringComparison.OrdinalIgnoreCase) >= 0 || obs.Encoder.IndexOf("qsv", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -142,8 +144,16 @@ namespace Eve.Core
                 }
                 else if (isNvencOrHw)
                 {
-                    obsAlreadyEfficient = true;
-                    res.ContradictoryEvidence.Add(string.Format("OBS is already efficiently configured ({0} {1} {2}) — preserving your active capture workflow.", obs.Encoder, obs.Preset, obs.RateControl));
+                    if (obsProc != null && (obsProc.Util3DPct >= 8.0 || obsProc.TotalPct >= 18.0))
+                    {
+                        obsHighActualOverhead = true;
+                        res.AttributedCauses.Add(string.Format("OBS preset ({0}) is efficient, but actual scene/compositing GPU overhead is elevated (3D {1:0.#}% · Enc {2:0.#}%)", obs.Preset, obsProc.Util3DPct, obsProc.UtilEncodePct));
+                    }
+                    else
+                    {
+                        obsAlreadyEfficient = true;
+                        res.ContradictoryEvidence.Add(string.Format("OBS encoder preset ({0} {1} {2}) is efficient; note scene compositing impact still depends on live workload.", obs.Encoder, obs.Preset, obs.RateControl));
+                    }
                 }
             }
 
@@ -163,16 +173,41 @@ namespace Eve.Core
                 res.OutcomeKind = InvestigationOutcomeKind.UserAuthorizationRequired;
             }
 
-            // 4. Multi-monitor high VRAM clock, VRAM occupancy, & DWM MPO state (never stop at a single factor)
-            if (cap.Displays.Count > 1 && latest.MemClockMHz.HasValue && latest.MemClockMHz.Value >= 4500)
-                res.AttributedCauses.Add(string.Format("Multi-monitor topology ({0} displays) holding VRAM at {1} MHz ({2})", cap.Displays.Count, latest.MemClockMHz.Value, latest.PState));
+            // 4. Power-state & display-topology interpretation (no arbitrary universal MemClock threshold!)
+            if (latest.NvidiaDrsPowerMode == 1 && avgUtil < 25.0)
+            {
+                res.AttributedCauses.Add("NVIDIA global Power Management Mode is set to Prefer Maximum Performance (forcing high P0 clocks at low load)");
+                if (string.IsNullOrEmpty(res.RecommendedRuleId))
+                {
+                    res.RecommendedRuleId = "gfx.nvidia_global_power_policy";
+                    res.NextActionLabel = "Test switching global NVIDIA power policy to Optimal/Normal";
+                    res.OutcomeKind = InvestigationOutcomeKind.UserAuthorizationRequired;
+                }
+            }
+            else if (cap.Displays.Count > 1 && string.Equals(latest.PState, "P0", StringComparison.OrdinalIgnoreCase) && avgUtil < 15.0)
+            {
+                res.SupportingEvidence.Add(string.Format("Hypothesis: {0} display(s) active alongside P0 idle power state{1} — driver clock scaling depends on display blanking/refresh rather than fixed clock thresholds.",
+                    cap.Displays.Count, latest.MemClockMHz.HasValue ? (" (" + latest.MemClockMHz.Value + " MHz VRAM)") : ""));
+            }
 
+            // Distinguish allocated VRAM from actual shared host-RAM spillover / memory pressure
             if (latest.VramTotalMB.HasValue && latest.VramTotalMB.Value > 0 && latest.VramUsedMB.HasValue)
             {
                 double vramPct = Math.Round(latest.VramUsedMB.Value * 100.0 / latest.VramTotalMB.Value, 1);
-                res.SupportingEvidence.Add(string.Format("VRAM usage: {0} / {1} MB ({2:0.#}%)", latest.VramUsedMB.Value, latest.VramTotalMB.Value, vramPct));
-                if (vramPct >= 85.0)
-                    res.AttributedCauses.Add(string.Format("High VRAM allocation ({0:0.#}% used) risking memory spill and frame-time stutters", vramPct));
+                res.SupportingEvidence.Add(string.Format("VRAM allocated: {0} / {1} MB ({2:0.#}%){3}",
+                    latest.VramUsedMB.Value, latest.VramTotalMB.Value, vramPct,
+                    latest.GpuSharedUsedMB.HasValue ? string.Format(" · Shared host spill: {0:0} MB", latest.GpuSharedUsedMB.Value) : ""));
+                bool highSpill = latest.GpuSharedUsedMB.HasValue && latest.GpuSharedUsedMB.Value >= 768.0;
+                if (vramPct >= 85.0 && (highSpill || !latest.GpuSharedUsedMB.HasValue))
+                {
+                    res.AttributedCauses.Add(highSpill
+                        ? string.Format("VRAM memory pressure: {0:0.#}% dedicated allocation with {1:0} MB spilling into shared RAM", vramPct, latest.GpuSharedUsedMB.Value)
+                        : string.Format("High VRAM allocation ({0:0.#}% of {1} MB) — monitor shared host-RAM spillover during gameplay", vramPct, latest.VramTotalMB.Value));
+                }
+                else if (vramPct >= 85.0 && !highSpill)
+                {
+                    res.ContradictoryEvidence.Add(string.Format("High VRAM allocation ({0:0.#}%), but shared host-RAM spillover is minimal ({1:0} MB) — likely pre-allocated pools rather than eviction.", vramPct, latest.GpuSharedUsedMB.Value));
+                }
             }
 
             if (cap.Os.MpoDisabled == true)
@@ -188,11 +223,12 @@ namespace Eve.Core
             if (avgUtil >= 15.0)
                 res.ContradictoryEvidence.Add("GPU is actively processing desktop/media work (" + avgUtil.ToString("0") + "% load) rather than idling.");
 
-            // Synthesize bounded resolution outcome without declaring total efficiency from OBS alone
+            // Synthesize bounded outcome without overclaiming from OBS alone
             if (!string.IsNullOrEmpty(res.RecommendedRuleId) && res.RecommendedRuleId != "gfx.mpo_default")
             {
-                res.Conclusion = "Redundant capture detected alongside elevated GPU power. Resolve " + res.RecommendedRuleId + " first before altering unrelated GPU settings.";
-                res.TerminationReason = "Resolved attribution to a single justified reversible intervention.";
+                res.OutcomeKind = InvestigationOutcomeKind.UserAuthorizationRequired;
+                res.Conclusion = "Hypothesis supported: " + res.RecommendedRuleId + " is an actionable candidate for elevated GPU activity. Original settings remain recoverable.";
+                res.TerminationReason = "Isolated actionable reversible intervention.";
             }
             else if (obsNeedsConfigTuning)
             {
@@ -200,6 +236,14 @@ namespace Eve.Core
                 res.Conclusion = obsTuningAdvice;
                 res.NextActionLabel = "Optimize OBS encoder settings";
                 res.TerminationReason = "Identified concrete OBS encoder improvement that preserves recording functionality.";
+            }
+            else if (obsHighActualOverhead)
+            {
+                res.OutcomeKind = InvestigationOutcomeKind.UserAuthorizationRequired;
+                res.Conclusion = string.Format("OBS encoder preset ({0}) is efficient, but actual scene/compositing GPU overhead is elevated at {1:0.0} W. Check complex browser/capture sources or scaling filters.",
+                    cap.ObsConfig.Preset, avgPower);
+                res.NextActionLabel = "Inspect heavy OBS scene sources";
+                res.TerminationReason = "Efficient encoder preset did not prevent high actual scene compositing load.";
             }
             else if (obsAlreadyEfficient)
             {
@@ -241,7 +285,17 @@ namespace Eve.Core
             return res;
         }
 
-        // Cooling efficiency investigation: polls multi-sample telemetry and never confuses elevated temp with thermal throttling!
+        public static int LiveCoolingWindowSamples = 8;
+        public static int LiveCoolingIntervalMs = 800;
+
+        static bool IsSustainedSample(GpuInfo s)
+        {
+            return (s.UtilPct.HasValue && s.UtilPct.Value >= 70) ||
+                   (s.PowerDrawW.HasValue && s.PowerLimitW.HasValue && s.PowerLimitW.Value > 0 && (s.PowerDrawW.Value / s.PowerLimitW.Value) >= 0.70);
+        }
+
+        // Cooling efficiency investigation: bounded sustained-load window, thermal trend, clock behavior,
+        // hotspot/throttle distinction. Rejects transient spikes and missing throttle telemetry!
         static InvestigationResult InvestigateCoolingEfficiency(SystemIntelligenceModel model, ISystemProbe probe, Stopwatch sw)
         {
             var res = new InvestigationResult
@@ -252,17 +306,20 @@ namespace Eve.Core
             };
 
             bool isLive = probe != null && string.Equals(probe.ProviderKind, "Live", StringComparison.OrdinalIgnoreCase);
+            bool isMultiStream = isLive || (probe != null && string.Equals(probe.ProviderKind, "MockStream", StringComparison.OrdinalIgnoreCase));
             var samples = new List<GpuInfo>();
-            int count = isLive ? 5 : 1;
+            int count = isMultiStream ? LiveCoolingWindowSamples : 1;
             for (int i = 0; i < count; i++)
             {
-                var snap = (i == 0 && model.Capabilities != null) ? model.Capabilities : (probe != null ? probe.Discover() : model.Capabilities);
+                var snap = (i == 0 && !isMultiStream && model.Capabilities != null)
+                    ? model.Capabilities
+                    : (probe != null ? probe.Discover() : model.Capabilities);
                 if (snap != null && snap.PrimaryGpu != null)
                 {
                     samples.Add(snap.PrimaryGpu);
                     if (i == count - 1) model.Capabilities = snap;
                 }
-                if (isLive && i < count - 1) System.Threading.Thread.Sleep(550);
+                if (isLive && i < count - 1) System.Threading.Thread.Sleep(LiveCoolingIntervalMs);
             }
 
             res.SamplesCollected = samples.Count;
@@ -279,46 +336,73 @@ namespace Eve.Core
                 return res;
             }
 
-            double minT = samples.Where(s => s.TempC.HasValue).Select(s => s.TempC.Value).Min();
+            double firstT = samples.Where(s => s.TempC.HasValue).Select(s => s.TempC.Value).First();
+            double lastT = samples.Where(s => s.TempC.HasValue).Select(s => s.TempC.Value).Last();
             double maxT = samples.Where(s => s.TempC.HasValue).Select(s => s.TempC.Value).Max();
+            double deltaT = Math.Round(lastT - firstT, 1);
             double avgUtil = samples.Where(s => s.UtilPct.HasValue).Select(s => (double)s.UtilPct.Value).DefaultIfEmpty(0).Average();
-            bool anyThrottled = samples.Any(s => s.IsThermallyThrottled == true);
-            bool underLoad = samples.Any(s => (s.UtilPct.HasValue && s.UtilPct.Value >= 70) ||
-                             (s.PowerDrawW.HasValue && s.PowerLimitW.HasValue && s.PowerLimitW.Value > 0 && (s.PowerDrawW.Value / s.PowerLimitW.Value) >= 0.70));
+            double peakUtil = samples.Where(s => s.UtilPct.HasValue).Select(s => (double)s.UtilPct.Value).DefaultIfEmpty(0).Max();
+            int sustainedCount = samples.Count(IsSustainedSample);
+            double sustainedFrac = samples.Count > 0 ? (double)sustainedCount / samples.Count : 0;
 
-            res.SupportingEvidence.Add(string.Format("Sampled {0} point(s): {1:0.0}–{2:0.0} C at {3:0}% avg GPU load", samples.Count, minT, maxT, avgUtil));
-            if (gpu.ClockMHz.HasValue) res.SupportingEvidence.Add("Core clock: " + gpu.ClockMHz.Value + " MHz");
-            if (gpu.FanPct.HasValue) res.SupportingEvidence.Add("Fan speed: " + gpu.FanPct.Value + "%");
+            bool anyThrottled = samples.Any(s => s.IsThermallyThrottled == true);
+            bool hasExplicitThrottleTelemetry = samples.Any(s => s.IsThermallyThrottled.HasValue);
+            bool confirmedNotThrottled = hasExplicitThrottleTelemetry && !anyThrottled;
+            bool transientSpike = isMultiStream && peakUtil >= 70.0 && sustainedFrac < 0.70;
+            bool sustainedWindowMet = isMultiStream ? (samples.Count >= 3 && sustainedFrac >= 0.70) : IsSustainedSample(gpu);
+            double limitC = gpu.ThrottleTempLimitC ?? (string.Equals(gpu.Vendor, "AMD", StringComparison.OrdinalIgnoreCase) ? 95.0 : 83.0);
+
+            res.SupportingEvidence.Add(string.Format("Window ({0} sample(s)): Temp {1:0.0}->{2:0.0} C (peak {3:0.0} C, delta {4:+0.0;-0.0;0} C) · Sustained {5}/{0} ({6:0}% avg)",
+                samples.Count, firstT, lastT, maxT, deltaT, sustainedCount, avgUtil));
+            if (gpu.HotspotTempC.HasValue) res.SupportingEvidence.Add(string.Format("Hotspot/junction: {0:0.0} C", gpu.HotspotTempC.Value));
+            var clkSamples = samples.Where(s => s.ClockMHz.HasValue).Select(s => s.ClockMHz.Value).ToList();
+            if (clkSamples.Count > 0) res.SupportingEvidence.Add(string.Format("Core clock: {0}->{1} MHz", clkSamples.First(), clkSamples.Last()));
+            if (!hasExplicitThrottleTelemetry)
+                res.ContradictoryEvidence.Add("Hardware thermal throttling telemetry is unavailable on this adapter/provider (cannot confirm absence of throttling).");
 
             if (anyThrottled)
             {
                 res.OutcomeKind = InvestigationOutcomeKind.NoSafeImprovementAvailable;
-                res.AttributedCauses.Add("Hardware thermal throttling active at " + maxT.ToString("0.0") + " C");
+                res.AttributedCauses.Add("Hardware thermal throttling confirmed at " + maxT.ToString("0.0") + " C");
                 res.Conclusion = "Confirmed physical thermal throttling in GPU telemetry. Clean dust filters, check fan curves, or service thermal paste.";
                 res.TerminationReason = "Hardware thermal throttling directly confirmed.";
             }
-            else if (!underLoad)
+            else if (transientSpike)
             {
                 res.OutcomeKind = InvestigationOutcomeKind.FurtherMeasurementRequired;
-                res.ContradictoryEvidence.Add(string.Format("GPU load stayed light ({0:0}% avg, {1:0.0} C max) during sampling.", avgUtil, maxT));
-                res.Conclusion = "No thermal throttling observed, but load remained too light to stress cooling. Run a demanding 3D game and click 'Measure cooling' again to test sustained thermal headroom.";
+                res.ContradictoryEvidence.Add(string.Format("Brief utilization spike ({0:0}% peak, sustained only {1}/{2} samples) is NOT sustained load.", peakUtil, sustainedCount, samples.Count));
+                res.Conclusion = "Observed only a brief utilization spike rather than sustained load. Run a continuous 3D workload and re-measure before judging cooling.";
+                res.NextActionLabel = "Measure continuous 3D load";
+                res.TerminationReason = "Brief spike rejected; sustained load requirement (>=70% of window) not met.";
+            }
+            else if (!sustainedWindowMet)
+            {
+                res.OutcomeKind = InvestigationOutcomeKind.FurtherMeasurementRequired;
+                res.ContradictoryEvidence.Add(string.Format("Load stayed light ({0:0}% avg, sustained {1}/{2} samples).", avgUtil, sustainedCount, samples.Count));
+                res.Conclusion = "Cannot validate sustained cooling from light load. Launch a demanding 3D game and click 'Measure load' again.";
                 res.NextActionLabel = "Measure under 3D load";
                 res.TerminationReason = "Insufficient sustained load to confirm thermal headroom.";
             }
-            else if (maxT >= 84.0 && gpu.IsThermallyThrottled != false)
+            else if (!hasExplicitThrottleTelemetry)
+            {
+                res.OutcomeKind = InvestigationOutcomeKind.FurtherMeasurementRequired;
+                res.Conclusion = string.Format("Sustained load reached {0:0.0} C, but hardware thermal throttle telemetry is unavailable on this GPU/provider — cannot verify absence of throttling.", maxT);
+                res.NextActionLabel = "Verify hardware sensors";
+                res.TerminationReason = "Throttle telemetry unavailable; refused to falsely claim healthy cooling.";
+            }
+            else if (maxT >= limitC || (deltaT >= 5.0 && lastT >= limitC - 3.0))
             {
                 res.OutcomeKind = InvestigationOutcomeKind.NoSafeImprovementAvailable;
-                res.AttributedCauses.Add("High sustained temperature (" + maxT.ToString("0.0") + " C) near thermal limit");
-                res.Conclusion = "Sustained load reached " + maxT.ToString("0.0") + " C with unverified throttle margin; inspect case airflow and fan curves.";
-                res.TerminationReason = "Elevated sustained load temperature observed.";
+                res.AttributedCauses.Add(string.Format("Temperature ({0:0.0} C, trend {1:+0.0;-0.0;0} C) approaching/at limit ({2:0} C)", maxT, deltaT, limitC));
+                res.Conclusion = "Sustained load temperature is near or at thermal limit (" + maxT.ToString("0.0") + " C); inspect airflow and fan curves.";
+                res.TerminationReason = "Thermal headroom constrained under sustained load.";
             }
             else
             {
-                // Elevated temperature (e.g. 76-82C) WITH IsThermallyThrottled == false is healthy boost, NOT throttling!
                 res.OutcomeKind = InvestigationOutcomeKind.ReasonableBehaviorConfirmed;
-                res.ContradictoryEvidence.Add("Zero hardware thermal throttle flags triggered during sustained load.");
-                res.Conclusion = string.Format("Cooling headroom is healthy under sustained load ({0:0.0} C max at {1:0}% load, zero thermal throttling).", maxT, avgUtil);
-                res.TerminationReason = "Verified healthy cooling under load without thermal throttling.";
+                res.SupportingEvidence.Add(string.Format("Explicit throttle telemetry reports zero thermal throttling under sustained load ({0:0.0} C max < {1:0} C limit).", maxT, limitC));
+                res.Conclusion = string.Format("Cooling headroom verified under sustained load ({0:0.0} C max at {1:0}% avg load, no thermal throttling).", maxT, avgUtil);
+                res.TerminationReason = "Verified sustained load cooling with explicit non-throttling telemetry.";
             }
 
             model.AddFact("inv.cooling.completed", "Thermal", "true", "Investigation");

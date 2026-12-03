@@ -168,7 +168,23 @@ namespace Eve.Core
         public bool? MsiCustomAffinity = null;
         public int? VramTotalMB = null;
         public int? VramUsedMB = null;
+        public double? HotspotTempC = null;
+        public double? ThrottleTempLimitC = null;
+        public double? GpuDedicatedUsedMB = null;
+        public double? GpuSharedUsedMB = null;
+        public int? NvidiaDrsPowerMode = null; // 0=Adaptive, 1=PreferMaxPerf, 5=OptimalPower
+        public string DriverBranch = "";
         public List<GpuProcessActivity> ActiveGpuProcesses = new List<GpuProcessActivity>();
+    }
+
+    public class ServiceTelemetryInfo
+    {
+        public string Name = "";
+        public string StartMode = "Unknown";
+        public string State = "Unknown";
+        public int ProcessId = 0;
+        public double WorkingSetMB = 0;
+        public double CpuSeconds = 0;
     }
 
     public class DisplayDeviceInfo
@@ -279,6 +295,7 @@ namespace Eve.Core
         public OsInfo Os = new OsInfo();
         public List<string> RunningProcesses = new List<string>();
         public List<string> FseCompatOverrides = new List<string>();
+        public List<ServiceTelemetryInfo> AuditedServices = new List<ServiceTelemetryInfo>();
         public List<ProcessMemoryGroup> TopMemoryProcesses = new List<ProcessMemoryGroup>();
         public List<StartupEntryInfo> StartupEntries = new List<StartupEntryInfo>();
         public ObsConfigInfo ObsConfig = new ObsConfigInfo();
@@ -353,6 +370,9 @@ namespace Eve.Core
         public bool IsIgnoredByUser;
         public List<SelectableSubItem> SubItems = new List<SelectableSubItem>();
         public string DecisionReason = "";  // Why accepted, rejected, or deferred
+        public bool SupportsExperiment = false;
+        public string ExperimentProposalText = "";
+        public string ExperimentOutcomeNote = "";
     }
 
     public enum InvestigationOutcomeKind
@@ -623,6 +643,49 @@ namespace Eve.Core
         public string ContextSnapshot = ""; // Captures baseline condition (e.g. "ram_ok") to detect material changes
     }
 
+    public class ExperimentTelemetrySnapshot
+    {
+        public DateTime CapturedAtUtc = DateTime.UtcNow;
+        public string HardwareFingerprint = "";
+        public string DriverVersion = "";
+        public string PState = "Unknown";
+        public double AvgPowerW;
+        public double AvgUtilPct;
+        public double AvgClockMHz;
+        public double AvgMemClockMHz;
+        public double AvgTempC;
+        public double DedicatedVramMB;
+        public double SharedVramMB;
+        public int SampleCount;
+    }
+
+    public class ExperimentRecord
+    {
+        public string ExperimentId = "";
+        public string RuleId = "";
+        public string Kind = "Workload";      // Workload | Efficiency
+        public string TargetProcess = "";
+        public string ContextSignature = "";
+        public string HardwareFingerprint = "";
+        public string DriverVersion = "";
+        public int OsBuild;
+        public string Hypothesis = "";
+        public List<string> SupportingEvidence = new List<string>();
+        public List<string> ContradictoryEvidence = new List<string>();
+        public WorkloadCaptureSession BaselineWorkload;
+        public WorkloadCaptureSession FollowUpWorkload;
+        public ExperimentTelemetrySnapshot BaselineTelemetry;
+        public ExperimentTelemetrySnapshot FollowUpTelemetry;
+        public string Status = "Planned"; // Planned | AppliedPendingFollowUp | Kept | RestoredRegression | RestoredInconclusive | RestoredQualityDisruption | Invalidated
+        public VerificationOutcome Verdict = VerificationOutcome.NotRun;
+        public bool Attributable = false;
+        public string OutcomeSummary = "";
+        public List<string> Limitations = new List<string>();
+        public DateTime CreatedAtUtc = DateTime.UtcNow;
+        public DateTime? CompletedAtUtc;
+        public bool KeepInconclusiveExplicitly = false;
+    }
+
     public class EngineState
     {
         public string LastMachineFingerprint = "";
@@ -635,6 +698,7 @@ namespace Eve.Core
         public List<string> AppliedRuleIds = new List<string>();
         public List<TuningSessionRecord> Sessions = new List<TuningSessionRecord>();
         public List<WorkloadCaptureSession> WorkloadBaselines = new List<WorkloadCaptureSession>();
+        public List<ExperimentRecord> Experiments = new List<ExperimentRecord>();
         public string PendingRestartSessionId = "";
         public string UnresolvedRecoverySummary = "";
         public string LastWorkloadVerdict = "";

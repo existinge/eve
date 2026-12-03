@@ -5,6 +5,7 @@ using System.Linq;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using System.Web.Script.Serialization;
 using Microsoft.Win32;
 using Eve.Core;
 
@@ -15,7 +16,8 @@ namespace Eve.Tests
         class DynamicProbe : ISystemProbe
         {
             public Func<SystemCapabilities> DiscoverFunc;
-            public string ProviderKind { get { return "Simulation"; } }
+            public string Kind = "Simulation";
+            public string ProviderKind { get { return Kind; } }
             public SystemCapabilities Discover() { return DiscoverFunc(); }
             public PerformanceBaseline CaptureBaseline() { return new PerformanceBaseline { AvailableRamGB = DiscoverFunc().AvailableRamGB }; }
         }
@@ -554,6 +556,10 @@ namespace Eve.Tests
                     Drives = new List<StorageInfo> { new StorageInfo { DriveLetter = "C", MediaType = "SSD", BusType = "NVMe", SizeGB = 1000, FreeGB = 420, HealthStatus = "Unknown" } },
                     Networks = new List<NetworkInfo> { new NetworkInfo { Name = "Wi-Fi", IsEthernet = false, LinkSpeed = "1.2 Gbps" } },
                     Os = new OsInfo { BuildNumber = 22631, ActivePowerPlanGuid = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", ActivePowerPlanName = "High performance", GameModeEnabled = true, GameDvrEnabled = false, DiagTrackDisabled = false, TrimDisabled = false, IsElevated = true },
+                    AuditedServices = new List<ServiceTelemetryInfo>
+                    {
+                        new ServiceTelemetryInfo { Name = "DiagTrack", State = "Running", StartMode = "Auto", WorkingSetMB = 42.0, CpuSeconds = 8.5 }
+                    },
                     DiscoveredGameExes = new List<string> { @"D:\Games\Valorant.exe" },
                     DirectXFlipPreferences = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { { @"D:\Games\Valorant.exe", "AutoHDR=1;" } }
                 };
@@ -617,6 +623,159 @@ namespace Eve.Tests
                 string coolRunMsg = eng27.ExecuteMeasurementAction("measure.cooling");
                 assert(noRawEnum && noAmbiguousPartial && hasMeasAction && coolRunMsg.Contains("78.0"),
                     "V28. Natural verification language, unambiguous coverage labels, & executable measurement controls work cleanly", "");
+
+                // === PRAXIS II: EMPIRICAL ADAPTIVE TUNING ADVERSARIAL TESTS (V29-V34) ===
+
+                // V29. Cooling: reject transient GPU utilization spike & refuse "Healthy cooling" when throttle telemetry is missing (null)
+                var transientStream = new Queue<SystemCapabilities>();
+                for (int si = 0; si < 9; si++)
+                {
+                    var cs = BaseDesktop("V29-Transient", true);
+                    cs.Gpus[0].TempC = si == 2 ? 79.0 : 54.0;
+                    cs.Gpus[0].UtilPct = si == 2 ? 85 : 15; // 1 of 8 window samples >=50% -> transient spike
+                    cs.Gpus[0].IsThermallyThrottled = false;
+                    transientStream.Enqueue(cs);
+                }
+                var eng29a = new TrueTunerEngine(
+                    new DynamicProbe { Kind = "MockStream", DiscoverFunc = () => transientStream.Count > 1 ? transientStream.Dequeue() : transientStream.Peek() },
+                    new ReadOnlySimulationMutator(), Path.Combine(testRoot, "s29a.json"));
+                var inv29a = eng29a.RunInvestigation("inv.cooling_efficiency");
+
+                var missingTelCap = BaseDesktop("V29-NoThrottleTel", true);
+                missingTelCap.Gpus[0].UtilPct = 92;
+                missingTelCap.Gpus[0].TempC = 79;
+                missingTelCap.Gpus[0].IsThermallyThrottled = null; // Telemetry unavailable!
+                var eng29b = new TrueTunerEngine(new MockProbe { Cap = missingTelCap }, new ReadOnlySimulationMutator(), Path.Combine(testRoot, "s29b.json"));
+                var inv29b = eng29b.RunInvestigation("inv.cooling_efficiency");
+                assert(inv29a.OutcomeKind == InvestigationOutcomeKind.FurtherMeasurementRequired &&
+                       inv29a.ContradictoryEvidence.Any(c => c.IndexOf("Brief utilization spike", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                       inv29b.OutcomeKind == InvestigationOutcomeKind.FurtherMeasurementRequired &&
+                       inv29b.Conclusion.IndexOf("healthy", StringComparison.OrdinalIgnoreCase) < 0 &&
+                       inv29b.Conclusion.IndexOf("throttle telemetry", StringComparison.OrdinalIgnoreCase) >= 0,
+                    "V29. Cooling window rejects transient load spike & refuses false 'healthy cooling' without throttle telemetry",
+                    string.Format("t={0} m={1}", inv29a.OutcomeKind, inv29b.OutcomeKind));
+
+                // V30. Graphics: no universal 4500 MHz mem-clock flag, distinguish VRAM allocation vs Shared spillover, and don't infer negligible OBS overhead from preset alone
+                var cap30 = BaseDesktop("V30-Vram-Obs", true);
+                cap30.Gpus[0].Name = "NVIDIA GeForce RTX 4070";
+                cap30.Gpus[0].MemClockMHz = 10501;
+                cap30.Gpus[0].PState = "P0";
+                cap30.Gpus[0].VramTotalMB = 12288;
+                cap30.Gpus[0].VramUsedMB = 10900;      // 88.7% allocated
+                cap30.Gpus[0].GpuSharedUsedMB = 120;  // Low shared spillover -> allocation != pressure!
+                cap30.Gpus[0].ActiveGpuProcesses = new List<GpuProcessActivity> { new GpuProcessActivity { ProcessName = "obs64", Util3DPct = 22.0, UtilEncodePct = 5.0 } };
+                cap30.ObsConfig = new ObsConfigInfo { IsInstalled = true, Encoder = "obs_nvenc_h264_tex", Preset = "P2", RateControl = "CQP" };
+                var inv30a = new TrueTunerEngine(new MockProbe { Cap = cap30 }, new ReadOnlySimulationMutator(), Path.Combine(testRoot, "s30a.json")).RunInvestigation("inv.gpu_activity");
+
+                var cap30Spill = BaseDesktop("V30-Spillover", true);
+                cap30Spill.Gpus[0].VramTotalMB = 8192;
+                cap30Spill.Gpus[0].VramUsedMB = 7600;
+                cap30Spill.Gpus[0].GpuSharedUsedMB = 1536; // Actual spillover into shared host RAM
+                var inv30b = new TrueTunerEngine(new MockProbe { Cap = cap30Spill }, new ReadOnlySimulationMutator(), Path.Combine(testRoot, "s30b.json")).RunInvestigation("inv.gpu_activity");
+
+                bool noBogusMemClockFlag = !inv30a.AttributedCauses.Any(c => c.IndexOf("10501", StringComparison.OrdinalIgnoreCase) >= 0);
+                bool allocNotPressure = !inv30a.AttributedCauses.Any(c => c.IndexOf("spilling", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                                        inv30a.ContradictoryEvidence.Any(c => c.IndexOf("shared", StringComparison.OrdinalIgnoreCase) >= 0);
+                bool realSpilloverFlagged = inv30b.AttributedCauses.Any(c => c.IndexOf("spilling into shared", StringComparison.OrdinalIgnoreCase) >= 0);
+                bool obsOverheadHonest = inv30a.AttributedCauses.Any(c => c.IndexOf("22%", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                                         !inv30a.Conclusion.Contains("negligible overhead");
+                assert(noBogusMemClockFlag && allocNotPressure && realSpilloverFlagged && obsOverheadHonest,
+                    "V30. Graphics removes arbitrary mem-clock limit, separates allocation from shared spillover, and measures actual OBS load",
+                    string.Format("mem={0} alloc={1} spill={2} obs={3}", noBogusMemClockFlag, allocNotPressure, realSpilloverFlagged, obsOverheadHonest));
+
+                // V31. High-refresh non-VRR monitor does NOT get VRROptimizeEnable=1 + idle enabled DiagTrack is NOT flagged
+                var cap31 = BaseDesktop("V31-NonVRR-IdleSvc", false);
+                cap31.Displays[0].RefreshHz = 165;
+                cap31.Displays[0].VrrSupported = false;
+                cap31.Os.DiagTrackDisabled = false;
+                cap31.DiscoveredGameExes.Add(@"C:\Games\nonvrr_game.exe");
+                cap31.AuditedServices.Add(new ServiceTelemetryInfo { Name = "DiagTrack", State = "Running", StartMode = "Auto", WorkingSetMB = 4.5, CpuSeconds = 0.2 });
+                var m31 = new MockMutator();
+                m31.WriteRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", @"C:\Games\nonvrr_game.exe", "", RegistryValueKind.String, false);
+                var eng31 = new TrueTunerEngine(new MockProbe { Cap = cap31 }, m31, Path.Combine(testRoot, "s31.json"));
+                var rep31 = eng31.ScanAndPlan();
+                var diagEval31 = rep31.Evaluations.First(e => e.Meta.Id == "debloat.background_diagtrack");
+                eng31.Tune(false, false);
+                object dxVal31; RegistryValueKind dxKind31;
+                m31.TryReadRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", @"C:\Games\nonvrr_game.exe", out dxVal31, out dxKind31);
+                string dxStr31 = dxVal31 != null ? dxVal31.ToString() : "";
+                assert(!dxStr31.Contains("VRROptimizeEnable=1") && diagEval31.AlreadyOptimal && diagEval31.CheckOutcome == CheckOutcome.Passed,
+                    "V31. High-refresh non-VRR skips VRROptimizeEnable=1, and idle DiagTrack (4.5MB / 0.2s CPU) is not flagged", "");
+
+                // V32. NVAPI DRS reversible experiment: PreferMaxPerf -> OptimalPower (5) improves idle power -> Kept & rollback restores exact mode
+                var cap32 = BaseDesktop("V32-NVAPI", true);
+                cap32.Os.ActivePowerPlanGuid = "381b4222-f694-41f0-9685-ff5bb260df2e";
+                cap32.Gpus[0].NvidiaDrsPowerMode = 1; // Currently PreferMaxPerf (idling high power)
+                cap32.Gpus[0].UtilPct = 3;
+                cap32.Gpus[0].PowerDrawW = 48.0;
+                cap32.Gpus[0].MemClockMHz = 10501;
+                var m32 = new MockMutator { NvidiaPowerMode = 1 };
+                var jsSer = new JavaScriptSerializer();
+                var dynProbe32 = new DynamicProbe
+                {
+                    DiscoverFunc = () =>
+                    {
+                        var clone = jsSer.Deserialize<SystemCapabilities>(jsSer.Serialize(cap32));
+                        clone.Gpus[0].NvidiaDrsPowerMode = m32.NvidiaPowerMode;
+                        clone.Gpus[0].PowerDrawW = m32.NvidiaPowerMode == 5 ? 18.0 : 48.0;
+                        clone.Gpus[0].MemClockMHz = m32.NvidiaPowerMode == 5 ? 405 : 10501;
+                        return clone;
+                    }
+                };
+                var eng32 = new TrueTunerEngine(dynProbe32, m32, Path.Combine(testRoot, "s32.json"));
+                var exp32 = ExperimentEngine.RunEfficiencyExperiment(eng32, dynProbe32, "gfx.nvidia_global_power_policy", 2, 10, false);
+                bool kept32 = exp32.Status == "Kept" && exp32.Verdict == VerificationOutcome.ImprovementVerified && m32.NvidiaPowerMode == 5;
+                bool rb32 = eng32.RollbackSession() && m32.NvidiaPowerMode == 1;
+                assert(kept32 && rb32,
+                    "V32. NVAPI DRS experiment switches PreferMaxPerf -> OptimalPower cleanly and rollback restores original mode 1",
+                    string.Format("st={0} v={1} mode={2} rb={3}", exp32.Status, exp32.Verdict, m32.NvidiaPowerMode, rb32));
+
+                // V33. Workload experiment: regressive FPS auto-restores & suppresses repeat; inconclusive auto-restores; stale baseline (>30m) rejected with 0 writes
+                var cap33 = BaseDesktop("V33-Workload-AutoRollback", false);
+                cap33.Gpus[0].NvidiaDrsPowerMode = 1;
+                cap33.Gpus[0].DriverVersion = "572.16";
+                var m33 = new MockMutator { NvidiaPowerMode = 1 };
+                var dynProbe33 = new DynamicProbe { DiscoverFunc = () => { var c = jsSer.Deserialize<SystemCapabilities>(jsSer.Serialize(cap33)); c.Gpus[0].NvidiaDrsPowerMode = m33.NvidiaPowerMode; return c; } };
+                var eng33 = new TrueTunerEngine(dynProbe33, m33, Path.Combine(testRoot, "s33.json"));
+
+                // 33a. Stale baseline (>30 min old) rejected BEFORE any mutation
+                var staleBase = new WorkloadCaptureSession { ProcessName = "g.exe", Resolution = "1920x1080", QualityContext = "Low", GpuDriverVersion = "572.16", CapturedAtUtc = ExperimentEngine.UtcNow().AddMinutes(-45), AvgFps = 180, Low1PctFps = 135, SampleCount = 900, DurationSeconds = 12, IsValidForComparison = true, BlockMeanFps = new List<double> { 179, 180, 181, 180, 180 } };
+                int wBefore33 = m33.WriteCount;
+                var staleExp = ExperimentEngine.RunWorkloadExperiment(eng33, new MockProbe { Cap = cap33 }, "gfx.nvidia_global_power_policy", staleBase, () => staleBase);
+                bool staleRejected = staleExp.Verdict == VerificationOutcome.IncomparableWorkload && m33.WriteCount == wBefore33;
+
+                // 33b. Regressive follow-up (-10% FPS) auto-restores NvidiaPowerMode == 1 and suppresses repeat recommendation
+                var freshBase = new WorkloadCaptureSession { ProcessName = "g.exe", Resolution = "1920x1080", QualityContext = "Low", GpuDriverVersion = "572.16", CapturedAtUtc = ExperimentEngine.UtcNow().AddMinutes(-1), AvgFps = 180, Low1PctFps = 135, SampleCount = 1000, DurationSeconds = 12, IsValidForComparison = true, BlockMeanFps = new List<double> { 179, 180, 181, 180, 180 } };
+                var regFollow = new WorkloadCaptureSession { ProcessName = "g.exe", Resolution = "1920x1080", QualityContext = "Low", GpuDriverVersion = "572.16", CapturedAtUtc = ExperimentEngine.UtcNow(), AvgFps = 160, Low1PctFps = 115, SampleCount = 1000, DurationSeconds = 12, IsValidForComparison = true, BlockMeanFps = new List<double> { 159, 161, 160, 160, 160 } };
+                var regExp = ExperimentEngine.RunWorkloadExperiment(eng33, dynProbe33, "gfx.nvidia_global_power_policy", freshBase, () => regFollow);
+                string regStatusBeforeDrv = regExp.Status;
+                int modeAfterRegRollback = m33.NvidiaPowerMode;
+                var repAfterReg = eng33.ScanAndPlan();
+                bool suppressedAfterReg = repAfterReg.Evaluations.First(e => e.Meta.Id == "gfx.nvidia_global_power_policy").SuppressedByReconciliation;
+
+                // 33c. Driver update invalidates prior conclusion so the rule can be re-evaluated honestly!
+                cap33.Gpus[0].DriverVersion = "575.00";
+                var repAfterDrvUpdate = eng33.ScanAndPlan();
+                bool invalidatedOnDrvChange = eng33.State.Experiments.Any(x => x.ExperimentId == regExp.ExperimentId && x.Status == "Invalidated") &&
+                                              !repAfterDrvUpdate.Evaluations.First(e => e.Meta.Id == "gfx.nvidia_global_power_policy").SuppressedByReconciliation;
+
+                // 33d. Inconclusive workload experiment auto-restores original state
+                var incFollow = new WorkloadCaptureSession { ProcessName = "g.exe", Resolution = "1920x1080", QualityContext = "Low", GpuDriverVersion = "575.00", CapturedAtUtc = ExperimentEngine.UtcNow(), AvgFps = 180.5, Low1PctFps = 135.2, SampleCount = 1000, DurationSeconds = 12, IsValidForComparison = true, BlockMeanFps = new List<double> { 180, 181, 180, 181, 180 } };
+                freshBase.GpuDriverVersion = "575.00";
+                var incExp = ExperimentEngine.RunWorkloadExperiment(eng33, dynProbe33, "gfx.nvidia_global_power_policy", freshBase, () => incFollow);
+                bool incRestored = incExp.Status == "RestoredInconclusive" && m33.NvidiaPowerMode == 1;
+
+                assert(staleRejected && regStatusBeforeDrv == "RestoredRegression" && modeAfterRegRollback == 1 && suppressedAfterReg && invalidatedOnDrvChange && incRestored,
+                    "V33. Workload experiments reject stale baseline, auto-restore regression/inconclusive, suppress repeat, & invalidate on driver update",
+                    string.Format("stale={0} reg={1} mode={2} sup={3} inv={4} inc={5}", staleRejected, regStatusBeforeDrv, modeAfterRegRollback, suppressedAfterReg, invalidatedOnDrvChange, incRestored));
+
+                // V34. Real unprivileged Windows NVAPI DRS & DXGKrnl GPU Adapter Memory integration check
+                bool nvapiDllFound = File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "nvapi64.dll"));
+                int liveDrsMode; string liveDrvBranch;
+                bool liveNvapiReadOk = NvidiaDrsApi.TryReadGlobalState(out liveDrvBranch, out liveDrsMode);
+                assert(!nvapiDllFound || (liveNvapiReadOk && (liveDrsMode == 0 || liveDrsMode == 1 || liveDrsMode == 5)),
+                    "V34. Real Windows NVAPI DRS BaseProfile power-management policy discovery works unprivileged",
+                    string.Format("dll={0} ok={1} mode={2} branch={3}", nvapiDllFound, liveNvapiReadOk, liveDrsMode, liveDrvBranch));
 
                 // V25. Real non-mock Windows integration test (Live Probe, DPAPI+File.Replace, ACL audit, Ephemeral HKCU Win32 Registry)
                 FixCompiler.DataDir = origDataDir;

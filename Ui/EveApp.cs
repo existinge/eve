@@ -511,6 +511,44 @@ namespace Eve.Ui
             });
         }
 
+        void RunExperimentAsync(string ruleId, int stageNumber)
+        {
+            if (_busy) return;
+            _busy = true;
+            _primaryBtn.IsEnabled = false;
+            _subtext.Text = "Running bounded reversible test...";
+            EmitTrayState(TrayVisualState.Tuning);
+
+            Task.Run(() =>
+            {
+                var exp = _engine.RunExperiment(ruleId, false, 3, 500);
+                var rep = _engine.ScanAndPlan(null, OperationMode.TuneAndVerify);
+                return new Tuple<ExperimentRecord, EngineReport>(exp, rep);
+            }).ContinueWith(t =>
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _busy = false;
+                    _primaryBtn.IsEnabled = true;
+                    if (t.Exception == null && t.Result != null)
+                    {
+                        _lastReport = t.Result.Item2;
+                        _expandedStages.Add(stageNumber);
+                        RenderReport(_lastReport);
+                        if (t.Result.Item1 != null && !string.IsNullOrEmpty(t.Result.Item1.OutcomeSummary))
+                            _subtext.Text = t.Result.Item1.OutcomeSummary;
+                        EmitTrayState(MapReportToTrayState(_lastReport));
+                        UpdateLayout();
+                        if (!_poppedOut) PositionAboveTray();
+                    }
+                    else
+                    {
+                        EmitTrayState(TrayVisualState.Failed);
+                    }
+                }));
+            });
+        }
+
         void RunInvestigationAsync(string investigationId)
         {
             if (_busy) return;
@@ -1043,7 +1081,7 @@ namespace Eve.Ui
                         });
                     }
 
-                    // Show completed investigation conclusion if available for this check (concise, avoid duplicating title)
+                    // Show completed investigation conclusion or experiment note if available for this check (concise, avoid duplicating title)
                     var completedInv = r.Model.Investigations.FirstOrDefault(iv => iv.InvestigationId == chk.ActionId && iv.Completed);
                     string bodyText = completedInv != null ? completedInv.Conclusion : chk.Summary;
                     if (!string.IsNullOrEmpty(bodyText) && !string.Equals(bodyText.Trim(), chk.Title.Trim(), StringComparison.OrdinalIgnoreCase))
@@ -1055,6 +1093,18 @@ namespace Eve.Ui
                             Foreground = BrSubText,
                             TextWrapping = TextWrapping.Wrap,
                             Margin = new Thickness(0, 0, 0, 5)
+                        });
+                    }
+                    if (!string.IsNullOrEmpty(chk.ExperimentOutcomeNote) &&
+                        !string.Equals(chk.ExperimentOutcomeNote.Trim(), bodyText != null ? bodyText.Trim() : "", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cs.Children.Add(new TextBlock
+                        {
+                            Text = chk.ExperimentOutcomeNote,
+                            FontSize = 10.5,
+                            Foreground = BrMuted,
+                            TextWrapping = TextWrapping.Wrap,
+                            Margin = new Thickness(0, 0, 0, 4)
                         });
                     }
 
@@ -1088,6 +1138,14 @@ namespace Eve.Ui
                         ignBtn.Margin = new Thickness(8, 0, 0, 0);
                         DockPanel.SetDock(ignBtn, Dock.Right);
                         actionRow.Children.Add(ignBtn);
+                    }
+                    if (chk.SupportsExperiment)
+                    {
+                        string expRuleId = chk.CheckId;
+                        var testBtn = MakeLinkBtn("Test change", () => RunExperimentAsync(expRuleId, stageNum));
+                        testBtn.Margin = new Thickness(8, 0, 0, 0);
+                        DockPanel.SetDock(testBtn, Dock.Right);
+                        actionRow.Children.Add(testBtn);
                     }
 
                     actionRow.Children.Add(new TextBlock

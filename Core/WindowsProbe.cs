@@ -460,6 +460,36 @@ namespace Eve.Core
             var dt = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Services\DiagTrack", "Start");
             cap.Os.DiagTrackDisabled = dt is int ? ((int)dt == 4) : (bool?)null;
 
+            // Live service resource telemetry (never recommends disabling an idle/stopped service purely because Start!=4)
+            try
+            {
+                using (var ss = new ManagementObjectSearcher("SELECT Name, StartMode, State, ProcessId FROM Win32_Service WHERE Name='DiagTrack' OR Name='SysMain'"))
+                foreach (ManagementObject o in ss.Get())
+                {
+                    var stInfo = new ServiceTelemetryInfo
+                    {
+                        Name = (o["Name"] ?? "").ToString(),
+                        StartMode = (o["StartMode"] ?? "Unknown").ToString(),
+                        State = (o["State"] ?? "Unknown").ToString(),
+                        ProcessId = o["ProcessId"] != null ? Convert.ToInt32(o["ProcessId"]) : 0
+                    };
+                    if (stInfo.ProcessId > 0)
+                    {
+                        try
+                        {
+                            using (var sp = Process.GetProcessById(stInfo.ProcessId))
+                            {
+                                stInfo.WorkingSetMB = Math.Round(sp.WorkingSet64 / 1048576.0, 1);
+                                stInfo.CpuSeconds = Math.Round(sp.TotalProcessorTime.TotalSeconds, 1);
+                            }
+                        }
+                        catch { }
+                    }
+                    cap.AuditedServices.Add(stInfo);
+                }
+            }
+            catch { }
+
             // DirectX UserGpuPreferences (per-app + Win11 22H2+ global DirectXUserGlobalSettings)
             try
             {
@@ -660,9 +690,20 @@ namespace Eve.Core
         }
     }
 
-    public class WindowsSystemMutator : ISystemMutator
+    public class WindowsSystemMutator : ISystemMutator, INvidiaDrsMutator
     {
         public bool IsSimulationOnly { get { return false; } }
+
+        public bool TryGetGlobalPowerMode(out int mode)
+        {
+            string branch;
+            return NvidiaDrsApi.TryReadGlobalState(out branch, out mode) && mode >= 0;
+        }
+
+        public bool SetGlobalPowerMode(int mode, bool dryRun, out string error)
+        {
+            return NvidiaDrsApi.TrySetGlobalPowerMode(mode, dryRun, out error);
+        }
         public bool IsElevated
         {
             get

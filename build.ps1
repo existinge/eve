@@ -8,7 +8,7 @@ $appIco = Join-Path $brand "app\EVE\EVE.ico"
 Write-Host "[1/4] Building Eve.Core.dll..." -ForegroundColor Cyan
 & $csc /nologo /target:library /optimize+ /out:"$root\Eve.Core.dll" `
     /r:System.dll /r:System.Core.dll /r:System.Management.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll `
-    "$root\AssemblyInfo.cs" "$root\Core\Models.cs" "$root\Core\Abstractions.cs" "$root\Core\CoverageAndMaturity.cs" "$root\Core\Journal.cs" "$root\Core\Privacy.cs" "$root\Core\Sensors.cs" "$root\Core\PresentMon.cs" "$root\Core\Investigations.cs" "$root\Core\Cortex.cs" "$root\Core\WindowsProbe.cs" "$root\Core\Rules.cs" "$root\Core\FixCompiler.cs" "$root\Core\Updater.cs" "$root\Core\Engine.cs"
+    "$root\AssemblyInfo.cs" "$root\Core\Models.cs" "$root\Core\Abstractions.cs" "$root\Core\CoverageAndMaturity.cs" "$root\Core\Journal.cs" "$root\Core\Privacy.cs" "$root\Core\Sensors.cs" "$root\Core\PresentMon.cs" "$root\Core\Investigations.cs" "$root\Core\Cortex.cs" "$root\Core\WindowsProbe.cs" "$root\Core\Rules.cs" "$root\Core\FixCompiler.cs" "$root\Core\Experiments.cs" "$root\Core\Updater.cs" "$root\Core\Engine.cs"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[2/4] Building eve-cli.exe..." -ForegroundColor Cyan

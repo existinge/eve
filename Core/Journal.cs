@@ -249,6 +249,17 @@ namespace Eve.Core
                 return true;
             }
 
+            if (e.OpKind == "NvapiDrs")
+            {
+                if (!e.RuleId.Equals("gfx.nvidia_global_power_policy", StringComparison.OrdinalIgnoreCase) || !Eq(e.SubKey, "0x1057EB71"))
+                { error = "Unauthorized NVAPI DRS recovery target: " + e.RuleId; return false; }
+                int prevM, newM;
+                if (!int.TryParse(e.PreviousPlanGuid ?? "", out prevM) || !int.TryParse(e.NewPlanGuid ?? "", out newM) ||
+                    (prevM != 0 && prevM != 1 && prevM != 5) || (newM != 0 && newM != 1 && newM != 5))
+                { error = "Invalid NVAPI DRS power mode value in recovery entry."; return false; }
+                return true;
+            }
+
             if (e.OpKind != "Registry") { error = "Unsupported recovery operation kind: " + e.OpKind; return false; }
             if (e.View != "Registry64") { error = "Unsupported registry view in recovery entry: " + e.View; return false; }
             if (e.Hive != "HKCU" && e.Hive != "HKLM") { error = "Unsupported registry hive: " + e.Hive; return false; }
@@ -780,11 +791,30 @@ namespace Eve.Core
 
         static string Describe(JournalEntry e)
         {
-            return e.OpKind == "PowerPlan" ? "Power plan" : (e.Hive + "\\" + e.SubKey + "\\" + e.ValueName);
+            if (e.OpKind == "PowerPlan") return "Power plan";
+            if (e.OpKind == "NvapiDrs") return "NVIDIA DRS Power Mode";
+            return e.Hive + "\\" + e.SubKey + "\\" + e.ValueName;
         }
 
         static string RestoreEntry(JournalEntry e, ISystemMutator inner)
         {
+            if (e.OpKind == "NvapiDrs")
+            {
+                var drs = inner as INvidiaDrsMutator;
+                if (drs == null) { e.Error = "NVAPI DRS mutator is unavailable for restoration."; return "RollbackFailed"; }
+                int prevM = int.Parse(e.PreviousPlanGuid);
+                int newM = int.Parse(e.NewPlanGuid);
+                int curM;
+                if (!drs.TryGetGlobalPowerMode(out curM)) { e.Error = "Cannot read current NVIDIA DRS power mode."; return "RollbackFailed"; }
+                if (curM == prevM) return e.Status == "Pending" ? "NotApplied" : "RolledBack";
+                if (curM != newM) { e.Error = "NVIDIA DRS power mode was changed outside EVE; not overwritten."; return "Conflict"; }
+                string err;
+                if (!drs.SetGlobalPowerMode(prevM, false, out err)) { e.Error = "Could not restore NVIDIA DRS power mode: " + err; return "RollbackFailed"; }
+                int afterM;
+                if (!drs.TryGetGlobalPowerMode(out afterM) || afterM != prevM) { e.Error = "NVIDIA DRS readback did not match original mode."; return "RollbackFailed"; }
+                return "RolledBack";
+            }
+
             if (e.OpKind == "PowerPlan")
             {
                 string cur = inner.GetActivePowerPlanGuid();
@@ -840,7 +870,7 @@ namespace Eve.Core
 
     // Wraps the real mutator. Every modification is authorized and recorded in the HMAC-signed write-ahead
     // journal BEFORE touching OS state, so an interruption halfway through never loses recovery data.
-    public class JournalingMutator : ISystemMutator
+    public class JournalingMutator : ISystemMutator, INvidiaDrsMutator
     {
         public ISystemMutator Inner { get; private set; }
         public JournalSessionHandle Active { get; set; }
@@ -852,6 +882,55 @@ namespace Eve.Core
         public bool IsSimulationOnly { get { return Inner.IsSimulationOnly; } }
         public bool TryReadRegistry(RegistryHive h, string sk, string vn, out object v, out RegistryValueKind k) { return Inner.TryReadRegistry(h, sk, vn, out v, out k); }
         public string GetActivePowerPlanGuid() { return Inner.GetActivePowerPlanGuid(); }
+
+        public bool TryGetGlobalPowerMode(out int mode)
+        {
+            mode = -1;
+            var drs = Inner as INvidiaDrsMutator;
+            return drs != null && drs.TryGetGlobalPowerMode(out mode);
+        }
+
+        public bool SetGlobalPowerMode(int mode, bool dryRun, out string error)
+        {
+            var drs = Inner as INvidiaDrsMutator;
+            if (drs == null) { error = "NVAPI DRS mutator unavailable on this provider."; return false; }
+            if (dryRun) return drs.SetGlobalPowerMode(mode, true, out error);
+            var session = RequireSession();
+            int prev;
+            if (!drs.TryGetGlobalPowerMode(out prev))
+            {
+                error = "Cannot determine original NVIDIA DRS power mode; refusing unjournaled write.";
+                return false;
+            }
+            if (prev == mode) { error = ""; return true; }
+            var entry = new JournalEntry
+            {
+                RuleId = CurrentRuleId ?? "",
+                OpKind = "NvapiDrs",
+                SubKey = "0x1057EB71",
+                PreviousPlanGuid = prev.ToString(CultureInfo.InvariantCulture),
+                NewPlanGuid = mode.ToString(CultureInfo.InvariantCulture)
+            };
+            session.Append(entry);
+            bool ok;
+            try { ok = drs.SetGlobalPowerMode(mode, false, out error); }
+            catch
+            {
+                int cur;
+                entry.Status = (drs.TryGetGlobalPowerMode(out cur) && cur == prev) ? "NotApplied" : "Applied";
+                try { session.Persist(); } catch { }
+                throw;
+            }
+            if (!ok)
+            {
+                int cur;
+                entry.Status = (drs.TryGetGlobalPowerMode(out cur) && cur == prev) ? "NotApplied" : "Applied";
+                try { session.Persist(); } catch { }
+                return false;
+            }
+            FinishApplied(session, entry);
+            return true;
+        }
 
         JournalSessionHandle RequireSession()
         {

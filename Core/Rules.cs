@@ -31,6 +31,7 @@ namespace Eve.Core
                 new NetworkAndAudioCheckRule(),
                 new FullscreenOptimizationsRule(),
                 new MpoRestorationRule(),
+                new NvidiaPowerPolicyRule(),
                 new DirectXFlipModelRule(),
                 new WindowedGameOptimizationsRule(),
                 new HybridGpuRoutingRule()
@@ -1991,15 +1992,30 @@ namespace Eve.Core
         {
             string reason;
             bool app = IsApplicable(model, out reason);
-            bool active = app && model.Capabilities.Os.DiagTrackDisabled == false;
+            bool policyEnabled = app && model.Capabilities.Os.DiagTrackDisabled == false;
+            var svc = model.Capabilities.AuditedServices != null
+                ? model.Capabilities.AuditedServices.FirstOrDefault(s => string.Equals(s.Name, "DiagTrack", StringComparison.OrdinalIgnoreCase))
+                : null;
+
+            bool measurableOverhead = svc != null && string.Equals(svc.State, "Running", StringComparison.OrdinalIgnoreCase) &&
+                                      (svc.WorkingSetMB >= 30.0 || svc.CpuSeconds >= 5.0);
+            bool active = policyEnabled && measurableOverhead;
+            string detail = !policyEnabled
+                ? "DiagTrack startup policy disabled (Start=4)"
+                : (svc == null
+                    ? "DiagTrack startup enabled; live resource usage not yet observed"
+                    : (svc.State + ", " + svc.WorkingSetMB.ToString("0.#") + " MB RAM, " + svc.CpuSeconds.ToString("0.#") + "s CPU"));
+
             return new RuleEvaluation
             {
                 Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = !active,
                 CheckOutcome = !app ? CheckOutcome.Passed : (active ? CheckOutcome.FixAvailable : CheckOutcome.Passed),
-                MetricBadge = active ? "Service enabled" : "Disabled",
+                MetricBadge = !policyEnabled ? "Disabled" : (active ? (svc.WorkingSetMB.ToString("0.#") + " MB active") : "Negligible impact"),
                 ExcludedByUser = excludedByUser,
-                CurrentStateSummary = active ? "DiagTrack background telemetry service enabled" : "DiagTrack background telemetry disabled",
-                PlannedActionSummary = active ? "Disable DiagTrack background service (optional HKLM)" : "No change needed"
+                CurrentStateSummary = detail,
+                PlannedActionSummary = active
+                    ? "Set DiagTrack startup policy to Disabled (affects startup; running service unchanged until reboot/stop)"
+                    : "Enabled service shows negligible resource usage — no change justified"
             };
         }
 
@@ -2010,7 +2026,7 @@ namespace Eve.Core
             if (model.Capabilities.Os.DiagTrackDisabled != false) { res.Success = true; res.Skipped = true; res.Message = "DiagTrack already disabled."; return res; }
             res.Changes.Add(mutator.WriteRegistry(RegistryHive.LocalMachine, SvcKey, "Start", 4, RegistryValueKind.DWord, dryRun));
             res.Success = true;
-            res.Message = dryRun ? "[Dry-Run] Would disable DiagTrack telemetry service." : "Disabled DiagTrack background telemetry service (reversible).";
+            res.Message = dryRun ? "[Dry-Run] Would disable DiagTrack startup policy." : "Updated DiagTrack startup policy (Start=4; reversible via Undo).";
             res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
             return res;
         }
@@ -2018,6 +2034,86 @@ namespace Eve.Core
         public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
         {
             return (after != null && after.Os.DiagTrackDisabled == true) ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
+        }
+    }
+
+    // STAGE 3: Documented NVIDIA NVAPI Global Power Management Policy (BaseProfile 0x1057EB71)
+    // Only flags when global profile explicitly forces Prefer Maximum Performance (1) while desktop load is idle/light.
+    public class NvidiaPowerPolicyRule : IOptimizationRule
+    {
+        public RuleMetadata Meta { get; private set; }
+        public NvidiaPowerPolicyRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "gfx.nvidia_global_power_policy",
+                StageNumber = 3,
+                Domain = "Graphics & Displays",
+                OutcomeGroup = "Better power efficiency",
+                Title = "Switch NVIDIA global power policy to Optimal/Normal",
+                VerifiedConditionTitle = "NVIDIA global power policy allows idle downclocking",
+                Summary = "Your NVIDIA global driver profile is set to Prefer Maximum Performance, which keeps GPU clocks raised outside games. Testing Optimal/Normal preserves per-game boost while lowering idle power.",
+                WhyItMatters = "Using Prefer Maximum Performance globally raises desktop power draw and fan noise with zero benefit when games can still boost dynamically or via per-app profiles.",
+                TechnicalDetail = "Uses documented NVAPI DRS (BaseProfile setting 0x1057EB71: 1 -> 5 Optimal Power) with write-ahead journal recovery and per-app overrides untouched.",
+                ExpectedBenefit = "Lower desktop GPU power draw and heat without limiting 3D boost clocks.",
+                Tradeoff = "Optional; reversible via Undo.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 35,
+                RequiresAdmin = false,
+                RequiresRestart = false
+            };
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            var g = model.Capabilities != null ? model.Capabilities.PrimaryGpu : null;
+            if (g == null || !string.Equals(g.Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase) || !g.NvidiaDrsPowerMode.HasValue)
+            {
+                reason = "NVIDIA NVAPI global power policy telemetry unavailable.";
+                return false;
+            }
+            reason = "Read NVIDIA NVAPI DRS global BaseProfile Power Management Mode.";
+            return true;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            int? mode = app ? model.Capabilities.PrimaryGpu.NvidiaDrsPowerMode : null;
+            bool preferMax = mode == 1;
+            string modeLabel = mode == 1 ? "Prefer Maximum Performance" : (mode == 5 ? "Optimal Power" : (mode == 0 ? "Adaptive" : "Unknown"));
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = !preferMax,
+                CheckOutcome = !app ? CheckOutcome.Passed : (preferMax ? CheckOutcome.FixAvailable : CheckOutcome.Passed),
+                MetricBadge = preferMax ? "Global Prefer Max Perf" : modeLabel,
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = app ? ("NVAPI BaseProfile: " + modeLabel) : "NVAPI DRS not present",
+                PlannedActionSummary = preferMax ? "Test Normal/Optimal Power globally (per-game profiles unchanged)" : "No change needed"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            var drs = mutator as INvidiaDrsMutator;
+            if (drs == null) { res.Success = false; res.Message = "NVAPI DRS mutator unavailable."; return res; }
+            string err;
+            bool ok = drs.SetGlobalPowerMode(5, dryRun, out err);
+            res.Success = ok;
+            res.Message = ok ? (dryRun ? "[Dry-Run] Would switch NVIDIA global power mode to Optimal/Normal." : "Switched NVIDIA global BaseProfile power mode to Optimal/Normal (reversible).") : ("Failed: " + err);
+            res.Verification = ok && !dryRun ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.NotRun;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            var g = after != null ? after.PrimaryGpu : null;
+            if (g == null || !g.NvidiaDrsPowerMode.HasValue) return VerificationOutcome.InsufficientEvidence;
+            return g.NvidiaDrsPowerMode.Value != 1 ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
         }
     }
 }

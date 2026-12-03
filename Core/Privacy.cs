@@ -26,6 +26,7 @@ namespace Eve.Core
         static readonly HashSet<string> AllowedSensorKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "gpu.temp_c", "gpu.power_w", "gpu.clock_mhz", "gpu.mem_clock_mhz", "gpu.util_pct", "gpu.enc_pct", "gpu.vram_used_pct",
+            "gpu.dedicated_mem_mb", "gpu.shared_mem_mb", "gpu.nvapi_drs_power_mode",
             "gpu.pstate", "gpu.thermal_throttle", "gpu.win_engine_3d_pct", "gpu.win_engine_encode_pct", "sys.dpc_time_pct", "sys.interrupt_time_pct"
         };
 
@@ -136,7 +137,13 @@ namespace Eve.Core
                     IsThermallyThrottled = g.IsThermallyThrottled,
                     MsiCustomAffinity = g.MsiCustomAffinity,
                     VramTotalMB = g.VramTotalMB,
-                    VramUsedMB = g.VramUsedMB
+                    VramUsedMB = g.VramUsedMB,
+                    HotspotTempC = g.HotspotTempC,
+                    ThrottleTempLimitC = g.ThrottleTempLimitC,
+                    GpuDedicatedUsedMB = g.GpuDedicatedUsedMB,
+                    GpuSharedUsedMB = g.GpuSharedUsedMB,
+                    NvidiaDrsPowerMode = g.NvidiaDrsPowerMode,
+                    DriverBranch = SafeText(g.DriverBranch, "")
                 };
                 foreach (var p in (g.ActiveGpuProcesses ?? new List<GpuProcessActivity>()))
                     ng.ActiveGpuProcesses.Add(new GpuProcessActivity

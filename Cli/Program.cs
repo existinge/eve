@@ -167,6 +167,33 @@ namespace Eve.Cli
                     Console.WriteLine(msg);
                     return 0;
                 }
+                case "experiment":
+                {
+                    if (args.Length < 2) { Console.Error.WriteLine("Usage: eve-cli experiment <ruleId> [--keep-inconclusive]"); return 2; }
+                    string ruleId = args[1];
+                    bool keepInc = args.Any(a => a.Equals("--keep-inconclusive", StringComparison.OrdinalIgnoreCase));
+                    var rec = engine.RunExperiment(ruleId, keepInc, 3, 500);
+                    if (jsonOut) { Console.WriteLine(js.Serialize(rec)); return rec.Status == "Kept" || rec.Status == "RestoredInconclusive" || rec.Status == "RestoredRegression" || rec.Status == "RestoredQualityDisruption" ? 0 : 1; }
+                    Console.WriteLine("Experiment [" + rec.Status + "] for " + rec.RuleId);
+                    if (!string.IsNullOrEmpty(rec.Hypothesis)) Console.WriteLine("  Hypothesis: " + rec.Hypothesis);
+                    if (rec.BaselineTelemetry != null && rec.FollowUpTelemetry != null)
+                    {
+                        Console.WriteLine(string.Format("  Before: GPU {0:0.0}W, {1:0.0}C, {2:0}% util, {3:0}MHz core, {4:0}MHz mem, Dedicated {5:0}MB, Shared {6:0}MB ({7} samples, P-state {8})",
+                            rec.BaselineTelemetry.AvgPowerW, rec.BaselineTelemetry.AvgTempC, rec.BaselineTelemetry.AvgUtilPct,
+                            rec.BaselineTelemetry.AvgClockMHz, rec.BaselineTelemetry.AvgMemClockMHz,
+                            rec.BaselineTelemetry.DedicatedVramMB, rec.BaselineTelemetry.SharedVramMB,
+                            rec.BaselineTelemetry.SampleCount, rec.BaselineTelemetry.PState));
+                        Console.WriteLine(string.Format("  After : GPU {0:0.0}W, {1:0.0}C, {2:0}% util, {3:0}MHz core, {4:0}MHz mem, Dedicated {5:0}MB, Shared {6:0}MB ({7} samples, P-state {8})",
+                            rec.FollowUpTelemetry.AvgPowerW, rec.FollowUpTelemetry.AvgTempC, rec.FollowUpTelemetry.AvgUtilPct,
+                            rec.FollowUpTelemetry.AvgClockMHz, rec.FollowUpTelemetry.AvgMemClockMHz,
+                            rec.FollowUpTelemetry.DedicatedVramMB, rec.FollowUpTelemetry.SharedVramMB,
+                            rec.FollowUpTelemetry.SampleCount, rec.FollowUpTelemetry.PState));
+                    }
+                    Console.WriteLine("  Outcome: " + rec.OutcomeSummary);
+                    if (engine.LastRollbackReport != null && rec.Status != "Kept")
+                        Console.WriteLine(string.Format("  Rollback [{0}]: {1} restored, {2} failed", engine.LastRollbackReport.State, engine.LastRollbackReport.Restored, engine.LastRollbackReport.Failed));
+                    return 0;
+                }
                 case "rollback":
                 {
                     string sid = args.Length > 1 && !args[1].StartsWith("-") ? args[1] : null;
@@ -257,7 +284,7 @@ namespace Eve.Cli
                 }
                 default:
                     Console.WriteLine("EVE True Tuner CLI");
-                    Console.WriteLine("Commands: scan | quick | investigate [id] | capture <exe> [sec] [quality] | tune [--dry-run] [--include-optional] | verify | rollback | snapshot <file> | replay <file> | export <file> | import <file> | exclude <ruleId> | include <ruleId>");
+                    Console.WriteLine("Commands: scan | quick | investigate [id] | measure [cooling|frame_pacing] | experiment <ruleId> | capture <exe> [sec] [quality] | tune [--dry-run] [--include-optional] | verify | rollback | snapshot <file> | replay <file> | export <file> | import <file> | exclude <ruleId> | include <ruleId>");
                     return 0;
             }
         }

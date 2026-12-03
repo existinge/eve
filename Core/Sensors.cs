@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Eve.Core
@@ -168,7 +170,43 @@ namespace Eve.Core
                 });
             }
 
+            // 3. DXGKrnl GPU Adapter Memory (Dedicated VRAM vs Shared System-RAM spillover)
+            try
+            {
+                double dedMb, shMb;
+                if (SampleGpuAdapterMemoryMb(out dedMb, out shMb))
+                {
+                    if (cap.PrimaryGpu != null)
+                    {
+                        cap.PrimaryGpu.GpuDedicatedUsedMB = dedMb;
+                        cap.PrimaryGpu.GpuSharedUsedMB = shMb;
+                    }
+                    readings.Add(new SensorReading { Key = "gpu.dedicated_mem_mb", Subsystem = "Graphics", Source = Name, Availability = SensorAvailability.Available, NumericValue = dedMb, Units = "MB", TimestampUtc = DateTime.UtcNow, IsValid = true });
+                    readings.Add(new SensorReading { Key = "gpu.shared_mem_mb", Subsystem = "Graphics", Source = Name, Availability = SensorAvailability.Available, NumericValue = shMb, Units = "MB", TimestampUtc = DateTime.UtcNow, IsValid = true });
+                }
+            }
+            catch { }
+
             return readings;
+        }
+
+        static bool SampleGpuAdapterMemoryMb(out double dedicatedMb, out double sharedMb)
+        {
+            dedicatedMb = 0; sharedMb = 0;
+            if (!PerformanceCounterCategory.Exists("GPU Adapter Memory")) return false;
+            var cat = new PerformanceCounterCategory("GPU Adapter Memory");
+            var data = cat.ReadCategory();
+            if (!data.Contains("Dedicated Usage") && !data.Contains("Shared Usage")) return false;
+            long maxDed = 0, maxShared = 0;
+            if (data.Contains("Dedicated Usage"))
+                foreach (InstanceData inst in data["Dedicated Usage"].Values)
+                    if (inst.Sample.RawValue > maxDed) maxDed = inst.Sample.RawValue;
+            if (data.Contains("Shared Usage"))
+                foreach (InstanceData inst in data["Shared Usage"].Values)
+                    if (inst.Sample.RawValue > maxShared) maxShared = inst.Sample.RawValue;
+            dedicatedMb = Math.Round(maxDed / 1048576.0, 1);
+            sharedMb = Math.Round(maxShared / 1048576.0, 1);
+            return maxDed > 0 || maxShared > 0;
         }
 
         public static List<GpuProcessActivity> SampleGpuProcesses()
@@ -321,6 +359,27 @@ namespace Eve.Core
                 IsValid = nvGpu.IsThermallyThrottled.HasValue
             });
 
+            // Documented NVAPI DRS BaseProfile Power Management Mode & Driver Branch
+            try
+            {
+                string branch; int drsMode;
+                if (NvidiaDrsApi.TryReadGlobalState(out branch, out drsMode))
+                {
+                    if (!string.IsNullOrEmpty(branch)) nvGpu.DriverBranch = branch;
+                    if (drsMode >= 0)
+                    {
+                        nvGpu.NvidiaDrsPowerMode = drsMode;
+                        string modeName = drsMode == 1 ? "PreferMaxPerf" : (drsMode == 5 ? "OptimalPower" : (drsMode == 0 ? "Adaptive" : ("Mode" + drsMode)));
+                        readings.Add(new SensorReading
+                        {
+                            Key = "gpu.nvapi_drs_power_mode", Subsystem = "Graphics", Source = "NVAPI DRS",
+                            Availability = SensorAvailability.Available, NumericValue = drsMode, StringValue = modeName, TimestampUtc = now, IsValid = true
+                        });
+                    }
+                }
+            }
+            catch { }
+
             return readings;
         }
 
@@ -408,11 +467,13 @@ namespace Eve.Core
             var amdGpu = cap.Gpus.FirstOrDefault(g => string.Equals(g.Vendor, "AMD", StringComparison.OrdinalIgnoreCase));
             string sys32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
             bool hasAdl = File.Exists(Path.Combine(sys32, "atiadlxx.dll"));
+            bool hasAdlx = File.Exists(Path.Combine(sys32, "amdadlx64.dll"));
 
             double? tempC = null;
             string note = hasAdl
                 ? "atiadlxx.dll found; OverdriveN temperature query returned unavailable on this adapter."
-                : "AMD ADL (atiadlxx.dll) not installed; thermal/power telemetry remains Unknown.";
+                : (hasAdlx ? "AMD ADLX (amdadlx64.dll) installed; ADL legacy fallback absent, sensors remain Unknown."
+                           : "AMD ADL/ADLX runtime not active; thermal/power telemetry remains Unknown.");
 
             if (hasAdl)
             {
@@ -455,7 +516,9 @@ namespace Eve.Core
                 Units = "W",
                 TimestampUtc = now,
                 IsValid = false,
-                Note = "AMD native power draw requires ADLX/Overdrive8 binding (unvalidated on physical AMD hardware)."
+                Note = hasAdlx
+                    ? "ADLX runtime present; native ADL/ADLX power & throttle sensors remain unvalidated on physical AMD hardware."
+                    : "AMD native power draw requires ADLX/Overdrive8 binding (unvalidated on physical AMD hardware)."
             });
             return readings;
         }
@@ -486,6 +549,127 @@ namespace Eve.Core
                 new SensorReading { Key = "gpu.temp_c", Subsystem = "Graphics", Source = Name, Availability = SensorAvailability.Unsupported, Units = "C", TimestampUtc = now, IsValid = false, Note = note },
                 new SensorReading { Key = "gpu.power_w", Subsystem = "Graphics", Source = Name, Availability = SensorAvailability.Unsupported, Units = "W", TimestampUtc = now, IsValid = false, Note = note }
             };
+        }
+    }
+
+    // Documented NVIDIA NVAPI Driver Settings (DRS) interface for reading/reversibly setting BaseProfile Power Mode (0x1057EB71).
+    public static class NvidiaDrsApi
+    {
+        const uint PREFERRED_PSTATE_ID = 0x1057EB71;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct NVDRS_SETTING
+        {
+            public uint version;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 2048)] public string settingName;
+            public uint settingId;
+            public uint settingType;
+            public uint settingLocation;
+            public uint isCurrentPredefined;
+            public uint isPredefinedValid;
+            public uint predefinedValue;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4096)] public byte[] predefinedPad;
+            public uint currentValue;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4096)] public byte[] currentPad;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr LoadLibraryA(string lpFileName);
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate IntPtr NvQueryInterface(uint id);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NvVoid();
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NvGetVer(out uint ver, StringBuilder branch);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NvCreateSess(out IntPtr sess);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NvSessOp(IntPtr sess);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NvGetProf(IntPtr sess, out IntPtr prof);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NvGetSet(IntPtr sess, IntPtr prof, uint id, ref NVDRS_SETTING st);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NvSetSet(IntPtr sess, IntPtr prof, ref NVDRS_SETTING st);
+
+        static NVDRS_SETTING NewSetting(uint id, uint val)
+        {
+            var st = new NVDRS_SETTING { settingId = id, settingType = 0, predefinedPad = new byte[4096], currentPad = new byte[4096], currentValue = val };
+            st.version = (uint)Marshal.SizeOf(typeof(NVDRS_SETTING)) | (1u << 16);
+            return st;
+        }
+
+        static bool Init(out NvQueryInterface qi)
+        {
+            qi = null;
+            try
+            {
+                IntPtr h = LoadLibraryA("nvapi64.dll");
+                if (h == IntPtr.Zero) return false;
+                IntPtr p = GetProcAddress(h, "nvapi_QueryInterface");
+                if (p == IntPtr.Zero) return false;
+                qi = (NvQueryInterface)Marshal.GetDelegateForFunctionPointer(p, typeof(NvQueryInterface));
+                IntPtr initPtr = qi(0x0150E828);
+                if (initPtr == IntPtr.Zero) return false;
+                return ((NvVoid)Marshal.GetDelegateForFunctionPointer(initPtr, typeof(NvVoid)))() == 0;
+            }
+            catch { return false; }
+        }
+
+        public static bool TryReadGlobalState(out string driverBranch, out int powerMode)
+        {
+            driverBranch = ""; powerMode = -1;
+            NvQueryInterface qi;
+            if (!Init(out qi)) return false;
+            try
+            {
+                var gv = (NvGetVer)Marshal.GetDelegateForFunctionPointer(qi(0x2926AAAD), typeof(NvGetVer));
+                uint dv; var sb = new StringBuilder(64);
+                if (gv(out dv, sb) == 0) driverBranch = sb.ToString().Trim();
+
+                IntPtr sess = IntPtr.Zero;
+                if (((NvCreateSess)Marshal.GetDelegateForFunctionPointer(qi(0x0694D52E), typeof(NvCreateSess)))(out sess) != 0 || sess == IntPtr.Zero)
+                    return !string.IsNullOrEmpty(driverBranch);
+                try
+                {
+                    if (((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0x375DBD6B), typeof(NvSessOp)))(sess) == 0)
+                    {
+                        IntPtr prof;
+                        if (((NvGetProf)Marshal.GetDelegateForFunctionPointer(qi(0xDA8466A0), typeof(NvGetProf)))(sess, out prof) == 0 && prof != IntPtr.Zero)
+                        {
+                            var st = NewSetting(PREFERRED_PSTATE_ID, 0);
+                            if (((NvGetSet)Marshal.GetDelegateForFunctionPointer(qi(0x73BF8338), typeof(NvGetSet)))(sess, prof, PREFERRED_PSTATE_ID, ref st) == 0)
+                                powerMode = unchecked((int)st.currentValue);
+                        }
+                    }
+                }
+                finally { ((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0xDAD9CFF8), typeof(NvSessOp)))(sess); }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool TrySetGlobalPowerMode(int mode, bool dryRun, out string error)
+        {
+            error = "";
+            if (mode != 0 && mode != 1 && mode != 5) { error = "Rejected unsupported NVIDIA DRS power mode: " + mode; return false; }
+            if (dryRun) return true;
+            NvQueryInterface qi;
+            if (!Init(out qi)) { error = "NVAPI (nvapi64.dll) unavailable."; return false; }
+            try
+            {
+                IntPtr sess = IntPtr.Zero;
+                if (((NvCreateSess)Marshal.GetDelegateForFunctionPointer(qi(0x0694D52E), typeof(NvCreateSess)))(out sess) != 0 || sess == IntPtr.Zero)
+                { error = "Could not create NVAPI DRS session."; return false; }
+                try
+                {
+                    if (((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0x375DBD6B), typeof(NvSessOp)))(sess) != 0)
+                    { error = "Could not load NVAPI DRS settings."; return false; }
+                    IntPtr prof;
+                    if (((NvGetProf)Marshal.GetDelegateForFunctionPointer(qi(0xDA8466A0), typeof(NvGetProf)))(sess, out prof) != 0 || prof == IntPtr.Zero)
+                    { error = "Could not open NVAPI BaseProfile."; return false; }
+                    var st = NewSetting(PREFERRED_PSTATE_ID, unchecked((uint)mode));
+                    int rcSet = ((NvSetSet)Marshal.GetDelegateForFunctionPointer(qi(0x577DD202), typeof(NvSetSet)))(sess, prof, ref st);
+                    if (rcSet != 0) { error = "NvAPI_DRS_SetSetting failed (code " + rcSet + ")."; return false; }
+                    int rcSave = ((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0xFCBC7E14), typeof(NvSessOp)))(sess);
+                    if (rcSave != 0) { error = "NvAPI_DRS_SaveSettings failed (code " + rcSave + ")."; return false; }
+                    return true;
+                }
+                finally { ((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0xDAD9CFF8), typeof(NvSessOp)))(sess); }
+            }
+            catch (Exception ex) { error = "NVAPI DRS modification failed: " + ex.Message; return false; }
         }
     }
 }

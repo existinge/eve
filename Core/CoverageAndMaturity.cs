@@ -201,6 +201,19 @@ namespace Eve.Core
                             SupportedEnvironments = "Windows 10/11",
                             CoveredByRuleIds = new[] { "gfx.fullscreen_optimizations", "gfx.mpo_default" },
                             Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = true, PerformanceValidated = false }
+                        },
+                        new ExpectedCapability
+                        {
+                            CapabilityId = "gfx.nvidia_driver_power_policy",
+                            Name = "NVIDIA NVAPI global driver power-management profile",
+                            StageNumber = 3,
+                            Applicability = "NVIDIA GPUs with NVAPI DRS access",
+                            RequiredContext = "NVDRS BaseProfile 0x1057EB71 value, GPU power draw, GPU temp & utilization",
+                            RequiredMeasurements = "Live NVAPI DRS setting + pre/post power and clock telemetry",
+                            ResolutionPathway = "Bounded reversible experiment testing Optimal/Adaptive vs Prefer Max Performance",
+                            SupportedEnvironments = "Windows 10/11 NVIDIA R470+ (nvapi64.dll)",
+                            CoveredByRuleIds = new[] { "gfx.nvidia_global_power_policy" },
+                            Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = true, PerformanceValidated = false }
                         }
                     }
                 },

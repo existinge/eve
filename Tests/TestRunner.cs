@@ -17,13 +17,15 @@ namespace Eve.Tests
         public PerformanceBaseline CaptureBaseline() { return new PerformanceBaseline { AvailableRamGB = Cap.AvailableRamGB }; }
     }
 
-    class MockMutator : ISystemMutator
+    class MockMutator : ISystemMutator, INvidiaDrsMutator
     {
         public bool IsElevated { get; set; }
         public bool IsSimulationOnly { get { return false; } }
         public Dictionary<string, object> Reg = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, RegistryValueKind> RegKind = new Dictionary<string, RegistryValueKind>(StringComparer.OrdinalIgnoreCase);
         public string PowerPlan = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"; // Default High Performance GUID
+        public int NvidiaPowerMode = 5;
+        public bool HasNvidiaDrs = true;
         public int WriteCount = 0;
         public Func<RegistryHive, string, string, Exception> WriteInterceptor;
 
@@ -93,6 +95,21 @@ namespace Eve.Tests
         }
 
         public string GetActivePowerPlanGuid() { return PowerPlan; }
+
+        public bool TryGetGlobalPowerMode(out int mode)
+        {
+            mode = NvidiaPowerMode;
+            return HasNvidiaDrs;
+        }
+
+        public bool SetGlobalPowerMode(int mode, bool dryRun, out string error)
+        {
+            error = "";
+            if (!HasNvidiaDrs) { error = "NVAPI unavailable in mock"; return false; }
+            if (mode != 0 && mode != 1 && mode != 5) { error = "Unsupported mode"; return false; }
+            if (!dryRun) { NvidiaPowerMode = mode; WriteCount++; }
+            return true;
+        }
     }
 
     class FailingSecondWriteMutator : MockMutator
