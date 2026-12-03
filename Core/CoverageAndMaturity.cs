@@ -440,11 +440,13 @@ namespace Eve.Core
 
             string label;
             if (executed == 0)
-                label = "Not evaluated (0/" + total + " capabilities)";
-            else if (unimpl > 0 || unsupported > 0)
-                label = string.Format("Partially evaluated ({0}/{1} contract capabilities)", Math.Min(impl, executed), total);
+                label = string.Format("{0}/{1} capabilities implemented · not yet evaluated here", impl, total);
+            else if (unimpl > 0)
+                label = string.Format("{0}/{1} capabilities implemented · {2} checked on this PC", impl, total, executed);
+            else if (unsupported > 0)
+                label = string.Format("{0}/{1} capabilities implemented · {2} active check(s), {3} unsupported on this hardware", impl, total, executed, unsupported);
             else
-                label = string.Format("Fully evaluated ({0}/{1} contract capabilities)", total, total);
+                label = string.Format("{0}/{1} capabilities implemented · all {2} checked on this PC", impl, total, executed);
 
             return new StageCoverageReport
             {

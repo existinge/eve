@@ -277,6 +277,11 @@ namespace Eve.Core
             nvGpu.UtilPct = ParseI(p[8]);
             nvGpu.EncPct = ParseI(p[9]);
             nvGpu.ThrottleReasonHex = p[10].Trim();
+            if (p.Length >= 13)
+            {
+                nvGpu.VramTotalMB = ParseI(p[11]);
+                nvGpu.VramUsedMB = ParseI(p[12]);
+            }
 
             // Parse NVML throttle bitmask: 0x20 = SW Thermal Slowdown, 0x40 = HW Thermal Slowdown
             try
@@ -293,6 +298,8 @@ namespace Eve.Core
             AddNum(readings, "gpu.mem_clock_mhz", "Graphics", nvGpu.MemClockMHz, "MHz", now);
             AddNum(readings, "gpu.util_pct", "Graphics", nvGpu.UtilPct, "%", now);
             AddNum(readings, "gpu.enc_pct", "Graphics", nvGpu.EncPct, "%", now);
+            if (nvGpu.VramTotalMB.HasValue && nvGpu.VramTotalMB.Value > 0 && nvGpu.VramUsedMB.HasValue)
+                AddNum(readings, "gpu.vram_used_pct", "Graphics", Math.Round(nvGpu.VramUsedMB.Value * 100.0 / nvGpu.VramTotalMB.Value, 1), "%", now);
             readings.Add(new SensorReading
             {
                 Key = "gpu.pstate",
@@ -339,7 +346,7 @@ namespace Eve.Core
                 var psi = new ProcessStartInfo
                 {
                     FileName = "nvidia-smi",
-                    Arguments = "--query-gpu=temperature.gpu,power.draw,power.limit,power.max_limit,clocks.gr,clocks.mem,pstate,fan.speed,utilization.gpu,utilization.encoder,clocks_throttle_reasons.active --format=csv,noheader,nounits",
+                    Arguments = "--query-gpu=temperature.gpu,power.draw,power.limit,power.max_limit,clocks.gr,clocks.mem,pstate,fan.speed,utilization.gpu,utilization.encoder,clocks_throttle_reasons.active,memory.total,memory.used --format=csv,noheader,nounits",
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     CreateNoWindow = true

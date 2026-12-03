@@ -25,13 +25,15 @@ namespace Eve.Core
                 new WindowsGameModeRule(),
                 new GameDvrCaptureDebloatRule(),
                 new BackgroundServicesRule(),
+                new DiagTrackTelemetryRule(),
                 new DuplicateCaptureOverlayRule(),
                 new StartupAndLaunchersDebloatRule(),
                 new NetworkAndAudioCheckRule(),
                 new FullscreenOptimizationsRule(),
                 new MpoRestorationRule(),
                 new DirectXFlipModelRule(),
-                new WindowedGameOptimizationsRule()
+                new WindowedGameOptimizationsRule(),
+                new HybridGpuRoutingRule()
             };
         }
     }
@@ -548,14 +550,15 @@ namespace Eve.Core
                 OutcomeGroup = "Improved stability",
                 Title = "Preserve SSD free-space headroom",
                 VerifiedConditionTitle = "SSD free space is healthy",
-                Summary = "Solid-state drives slow down and struggle with shader caching when free space drops below 15%.",
-                WhyItMatters = "Low free space increases asset-streaming stutter and reduces drive longevity.",
-                TechnicalDetail = "Checks fixed volume free space percentage.",
-                ExpectedBenefit = "Consistent asset streaming and shader cache writes.",
+                Summary = "Checks volume free-space headroom and physical drive health without assuming unknown SMART status is healthy.",
+                WhyItMatters = "Low SSD free space increases shader/streaming stutter, and unrecognized health telemetry requires inspection rather than false reassurance.",
+                TechnicalDetail = "Checks fixed volume free space (<15%) paired with MSFT_PhysicalDisk media type, bus type, and health status.",
+                ExpectedBenefit = "Consistent asset streaming, shader caching, and honest drive health visibility.",
                 Tradeoff = "Manual cleanup — EVE never deletes personal files automatically.",
                 Class = InterventionClass.Guided,
                 Risk = RiskLevel.Low,
-                Evidence = EvidenceQuality.High
+                Evidence = EvidenceQuality.High,
+                InvestigationId = "inv.storage_and_trim"
             };
         }
 
@@ -567,17 +570,27 @@ namespace Eve.Core
 
         public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
         {
-            var tight = model.Capabilities.Drives.Where(d => d.SizeGB > 0 && (d.FreeGB / d.SizeGB) < 0.15).ToList();
-            bool opt = tight.Count == 0;
+            var drives = model.Capabilities.Drives;
+            var tight = drives.Where(d => d.SizeGB > 0 && (d.FreeGB / d.SizeGB) < 0.15).ToList();
+            var badHealth = drives.Where(d => d.HealthStatus == "Warning" || d.HealthStatus == "Unhealthy").ToList();
+            bool opt = tight.Count == 0 && badHealth.Count == 0;
+            bool unknownHealth = drives.Count > 0 && drives.All(d => d.HealthStatus == "Unknown");
+            string cur = badHealth.Count > 0
+                ? ("Drive health warning: " + string.Join(", ", badHealth.Select(d => d.DriveLetter + ": " + d.HealthStatus)))
+                : (tight.Count > 0
+                    ? ("Low free space on " + string.Join(", ", tight.Select(d => d.DriveLetter + ":\\")))
+                    : (unknownHealth ? "Free space OK · drive health telemetry Unknown" : "Free space & reported drive health look healthy"));
             return new RuleEvaluation
             {
                 Meta = Meta,
-                IsApplicable = model.Capabilities.Drives.Count > 0,
-                ApplicabilityReason = "Checked fixed volumes.",
+                IsApplicable = drives.Count > 0,
+                ApplicabilityReason = "Checked fixed volume free space and Windows Storage health.",
                 AlreadyOptimal = opt,
+                CheckOutcome = !opt ? CheckOutcome.Investigate : (unknownHealth ? CheckOutcome.MeasurementNeeded : CheckOutcome.Passed),
+                MetricBadge = badHealth.Count > 0 ? "Health warning" : (tight.Count > 0 ? "Low SSD headroom" : (unknownHealth ? "Health Unknown" : "Headroom OK")),
                 ExcludedByUser = excludedByUser,
-                CurrentStateSummary = opt ? "Healthy free space" : ("Low space on " + string.Join(", ", tight.Select(d => d.DriveLetter + ":\\"))),
-                PlannedActionSummary = opt ? "No change needed" : "Free up space on low-headroom drives"
+                CurrentStateSummary = cur,
+                PlannedActionSummary = !opt ? "Investigate drive health and free space" : "No change needed"
             };
         }
 
@@ -1491,7 +1504,7 @@ namespace Eve.Core
         }
     }
 
-    // STAGE 3: Restore Windows Fullscreen Optimizations (fixes legacy script overrides breaking Independent Flip / VRR)
+    // STAGE 3: Optional Fullscreen Optimizations Policy Audit (never treats deliberate compatibility choices as wrong)
     public class FullscreenOptimizationsRule : IOptimizationRule
     {
         const string StoreKey = @"System\GameConfigStore";
@@ -1504,16 +1517,16 @@ namespace Eve.Core
                 StageNumber = 3,
                 Domain = "Graphics & Displays",
                 OutcomeGroup = "Smoother gaming",
-                Title = "Restore Windows Fullscreen Optimizations",
-                VerifiedConditionTitle = "Fullscreen Optimizations follow Windows defaults",
-                Summary = "Clears global GameConfigStore overrides left by legacy tweak scripts so DX11/DX12 games can use Windows Independent Flip, faster Alt-Tab, and VRR cleanly.",
-                WhyItMatters = "Globally disabling Fullscreen Optimizations forces legacy exclusive/composition paths that increase Alt-Tab stalls and break windowed-borderless flip upgrades.",
-                TechnicalDetail = "Removes global FSO disable flags under HKCU\\System\\GameConfigStore (GameDVR_FSEBehaviorMode, GameDVR_HonorUserFSEBehaviorMode, GameDVR_DXGIHonorFSEWindowsCompatible).",
-                ExpectedBenefit = "Smoother DXGI presentation, faster Alt-Tab transitions, and working AutoHDR/VRR without per-game quality loss.",
-                Tradeoff = "Reversible; per-exe Compatibility flags set directly by the user are left untouched.",
-                Class = InterventionClass.Automatic,
+                Title = "Restore global Fullscreen Optimizations",
+                VerifiedConditionTitle = "Global Fullscreen Optimizations follow Windows defaults",
+                Summary = "A global GameConfigStore flag disables Windows Fullscreen Optimizations across all games. Clearing it restores Independent Flip and faster Alt-Tab unless intentionally kept as a compatibility workaround.",
+                WhyItMatters = "Global FSO disable scripts affect every game and break windowed-borderless Flip-Model upgrades; individual games needing legacy behavior can use per-app Compatibility properties instead.",
+                TechnicalDetail = "Removes global flags under HKCU\\System\\GameConfigStore (GameDVR_FSEBehaviorMode, GameDVR_HonorUserFSEBehaviorMode, GameDVR_DXGIHonorFSEWindowsCompatible) while leaving per-app AppCompatFlags untouched.",
+                ExpectedBenefit = "Modern DX11/DX12 Independent Flip presentation and smoother Alt-Tab when global override came from an old tweak pack.",
+                Tradeoff = "Optional: keep this override if you intentionally disabled FSO globally for a specific older title.",
+                Class = InterventionClass.Optional,
                 Risk = RiskLevel.Low,
-                Evidence = EvidenceQuality.High,
+                Evidence = EvidenceQuality.Moderate,
                 ExecutionTier = 20,
                 RequiresAdmin = false,
                 RequiresRestart = false
@@ -1522,22 +1535,25 @@ namespace Eve.Core
 
         public bool IsApplicable(SystemIntelligenceModel model, out string reason)
         {
-            reason = "Applicable on Windows 10/11.";
+            reason = "Audited HKCU GameConfigStore & per-exe AppCompatFlags.";
             return true;
         }
 
         public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
         {
-            bool disabled = model.Capabilities.Os.FseGloballyDisabled == true;
+            var cap = model.Capabilities;
+            bool disabled = cap.Os.FseGloballyDisabled == true;
+            int perExeCount = cap.FseCompatOverrides != null ? cap.FseCompatOverrides.Count : 0;
+            string compatNote = perExeCount > 0 ? string.Format(" ({0} per-app override(s) preserved)", perExeCount) : "";
             return new RuleEvaluation
             {
-                Meta = Meta, IsApplicable = true, ApplicabilityReason = "Audited HKCU GameConfigStore global FSO overrides.",
+                Meta = Meta, IsApplicable = true, ApplicabilityReason = "Checked global GameConfigStore vs per-app DXGI overrides" + compatNote + ".",
                 AlreadyOptimal = !disabled,
                 CheckOutcome = disabled ? CheckOutcome.FixAvailable : CheckOutcome.Passed,
-                MetricBadge = disabled ? "FSO globally disabled" : "Windows default",
+                MetricBadge = disabled ? "Global FSO override" : (perExeCount > 0 ? (perExeCount + " per-app override(s)") : "Windows default"),
                 ExcludedByUser = excludedByUser,
-                CurrentStateSummary = disabled ? "Global GameConfigStore override disables Fullscreen Optimizations" : "Fullscreen Optimizations active (Windows default)",
-                PlannedActionSummary = disabled ? "Restore Windows Fullscreen Optimizations defaults (reversible HKCU change)" : "No change needed"
+                CurrentStateSummary = disabled ? ("Global override disables Fullscreen Optimizations" + compatNote) : ("Fullscreen Optimizations active" + compatNote),
+                PlannedActionSummary = disabled ? "Clear global override while keeping per-app compatibility flags intact" : "No change needed"
             };
         }
 
@@ -1549,7 +1565,7 @@ namespace Eve.Core
             res.Changes.Add(mutator.DeleteRegistry(RegistryHive.CurrentUser, StoreKey, "GameDVR_HonorUserFSEBehaviorMode", dryRun));
             res.Changes.Add(mutator.DeleteRegistry(RegistryHive.CurrentUser, StoreKey, "GameDVR_DXGIHonorFSEWindowsCompatible", dryRun));
             res.Success = true;
-            res.Message = dryRun ? "[Dry-Run] Would clear global FSO disable overrides." : "Restored Windows Fullscreen Optimizations defaults (reversible).";
+            res.Message = dryRun ? "[Dry-Run] Would clear global FSO disable overrides." : "Cleared global FSO overrides (per-app compatibility preserved; reversible).";
             res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
             return res;
         }
@@ -1560,7 +1576,7 @@ namespace Eve.Core
         }
     }
 
-    // STAGE 3: Restore DWM Multi-Plane Overlay (MPO) when explicitly disabled by OverlayTestMode=5
+    // STAGE 3: Restore DWM Multi-Plane Overlay (distinguishes removing OverlayTestMode=5 from verified hardware MPO operation)
     public class MpoRestorationRule : IOptimizationRule
     {
         const string DwmKey = @"SOFTWARE\Microsoft\Windows\Dwm";
@@ -1573,13 +1589,13 @@ namespace Eve.Core
                 StageNumber = 3,
                 Domain = "Graphics & Displays",
                 OutcomeGroup = "Smoother gaming",
-                Title = "Restore DWM Multi-Plane Overlay (MPO)",
-                VerifiedConditionTitle = "DWM Multi-Plane Overlay follows Windows defaults",
-                Summary = "Multi-Plane Overlay allows Windows to scan out windowed/borderless apps and overlays with lower composition overhead and lower desktop power draw.",
-                WhyItMatters = "OverlayTestMode=5 is sometimes left behind from old driver workarounds, disabling hardware MPO planes and forcing heavier DWM GPU composition.",
-                TechnicalDetail = "Removes HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\\OverlayTestMode (Admin & restart required; journal preserves original DWord for Undo).",
-                ExpectedBenefit = "Restores hardware overlay scan-out for lower windowed latency and desktop power.",
-                Tradeoff = "Re-enable OverlayTestMode via Undo if you previously added it to work around a specific display flicker issue.",
+                Title = "Restore DWM Multi-Plane Overlay policy",
+                VerifiedConditionTitle = "No registry override disables DWM MPO",
+                Summary = "OverlayTestMode=5 disables Windows Multi-Plane Overlay scan-out. Removing it lets DWM use hardware overlays if supported, though you should keep it if added as a flicker workaround.",
+                WhyItMatters = "Disabling MPO forces full DWM composition copies, which can raise multi-monitor desktop GPU power and windowed latency.",
+                TechnicalDetail = "Removes HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\\OverlayTestMode (Admin & restart required). Removing the key restores policy only — hardware overlay use is not directly probed.",
+                ExpectedBenefit = "Lowers DWM composition overhead when hardware MPO operates normally.",
+                Tradeoff = "Optional: Undo restores OverlayTestMode immediately if display flicker returns.",
                 Class = InterventionClass.Optional,
                 Risk = RiskLevel.Low,
                 Evidence = EvidenceQuality.Moderate,
@@ -1605,10 +1621,10 @@ namespace Eve.Core
                 Meta = Meta, IsApplicable = app, ApplicabilityReason = reason,
                 AlreadyOptimal = !app,
                 CheckOutcome = app ? CheckOutcome.FixAvailable : CheckOutcome.Passed,
-                MetricBadge = app ? "MPO disabled (OverlayTestMode=5)" : "Windows default",
+                MetricBadge = app ? "OverlayTestMode=5" : "No override",
                 ExcludedByUser = excludedByUser,
-                CurrentStateSummary = app ? "DWM Multi-Plane Overlay disabled by registry override" : "DWM Multi-Plane Overlay enabled (Windows default)",
-                PlannedActionSummary = app ? "Remove OverlayTestMode=5 to restore Windows MPO (optional, restart required)" : "No change needed"
+                CurrentStateSummary = app ? "Registry override disables DWM MPO" : "No registry override disabling MPO",
+                PlannedActionSummary = app ? "Remove OverlayTestMode=5 (optional; keep if added for display flicker)" : "No change needed"
             };
         }
 
@@ -1616,10 +1632,10 @@ namespace Eve.Core
         {
             var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
             if (!mutator.IsElevated && !dryRun) { res.Success = false; res.Message = "Requires Administrator privileges."; return res; }
-            if (model.Capabilities.Os.MpoDisabled != true) { res.Success = true; res.Skipped = true; res.Message = "MPO already enabled."; return res; }
+            if (model.Capabilities.Os.MpoDisabled != true) { res.Success = true; res.Skipped = true; res.Message = "MPO override not present."; return res; }
             res.Changes.Add(mutator.DeleteRegistry(RegistryHive.LocalMachine, DwmKey, "OverlayTestMode", dryRun));
             res.Success = true;
-            res.Message = dryRun ? "[Dry-Run] Would remove OverlayTestMode=5 to restore DWM MPO." : "Removed OverlayTestMode override (restart required to restore DWM MPO).";
+            res.Message = dryRun ? "[Dry-Run] Would remove OverlayTestMode=5." : "Removed OverlayTestMode override (restart Windows to apply policy).";
             res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.RestartRequired;
             return res;
         }
@@ -1630,7 +1646,7 @@ namespace Eve.Core
         }
     }
 
-    // STAGE 4: Ensure NTFS SSD TRIM is enabled when SSD storage is present
+    // STAGE 4: Ensure NTFS SSD TRIM is enabled when verified SSD storage is present (distinguishes OS policy from device capability)
     public class StorageTrimRule : IOptimizationRule
     {
         const string FsKey = @"SYSTEM\CurrentControlSet\Control\FileSystem";
@@ -1643,13 +1659,13 @@ namespace Eve.Core
                 StageNumber = 4,
                 Domain = "Memory & Storage",
                 OutcomeGroup = "Improved stability",
-                Title = "Ensure SSD TRIM is enabled",
-                VerifiedConditionTitle = "SSD TRIM is enabled",
-                Summary = "Ensures Windows sends TRIM/Deallocate notifications to solid-state drives so garbage collection and write speeds stay consistent.",
-                WhyItMatters = "If NtfsDisableDeleteNotify is non-zero on an SSD system, deleted blocks aren't trimmed, increasing write amplification and asset-loading latency over time.",
-                TechnicalDetail = "Checks HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\NtfsDisableDeleteNotify and sets 0 (enabled) if disabled on an SSD system.",
-                ExpectedBenefit = "Preserves sustained SSD write speeds and shader/asset streaming consistency.",
-                Tradeoff = "None on SSDs; reversible via Recovery Journal.",
+                Title = "Ensure Windows SSD TRIM policy is active",
+                VerifiedConditionTitle = "Windows NTFS TRIM policy is enabled",
+                Summary = "Solid-state drives were detected while Windows delete-notification (TRIM) policy is disabled. Re-enabling NTFS delete notifications lets supported SSDs reclaim freed blocks.",
+                WhyItMatters = "Without TRIM notifications, SSDs experience higher write amplification and slower sustained writes.",
+                TechnicalDetail = "Distinguishes HKLM\\...\\Control\\FileSystem\\NtfsDisableDeleteNotify policy from physical MSFT_PhysicalDisk SSD/NVMe & IOCTL TrimSupported capability.",
+                ExpectedBenefit = "Preserves sustained SSD write performance.",
+                Tradeoff = "Reversible HKLM configuration change.",
                 Class = InterventionClass.Automatic,
                 Risk = RiskLevel.Low,
                 Evidence = EvidenceQuality.High,
@@ -1659,22 +1675,25 @@ namespace Eve.Core
             };
         }
 
-        static bool HasSsd(SystemCapabilities cap)
+        static bool HasVerifiedSsd(SystemCapabilities cap)
         {
             return cap != null && cap.Drives != null && cap.Drives.Any(d =>
                 (d.MediaType ?? "").IndexOf("SSD", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                (d.MediaType ?? "").IndexOf("NVMe", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                (d.MediaType ?? "").IndexOf("Solid", StringComparison.OrdinalIgnoreCase) >= 0);
+                (d.BusType ?? "").IndexOf("NVMe", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                d.TrimSupported == true);
         }
 
         public bool IsApplicable(SystemIntelligenceModel model, out string reason)
         {
-            if (!HasSsd(model.Capabilities) || !model.Capabilities.Os.TrimDisabled.HasValue)
+            var cap = model.Capabilities;
+            if (!HasVerifiedSsd(cap) || !cap.Os.TrimDisabled.HasValue)
             {
-                reason = "SSD TRIM policy state not flagged on this drive configuration.";
+                reason = cap.Drives.Any(d => d.MediaType == "Unknown")
+                    ? "Storage media telemetry unavailable; refusing to assume SSD TRIM policy."
+                    : "No SSD TRIM policy misconfiguration detected.";
                 return false;
             }
-            reason = "SSD volume and NTFS TRIM policy state detected.";
+            reason = "SSD hardware and NTFS TRIM policy state verified.";
             return true;
         }
 
@@ -1683,15 +1702,17 @@ namespace Eve.Core
             string reason;
             bool app = IsApplicable(model, out reason);
             bool disabled = app && model.Capabilities.Os.TrimDisabled == true;
+            var ssds = model.Capabilities.Drives.Where(d => d.MediaType == "SSD" || d.BusType == "NVMe").ToList();
+            string devTrim = ssds.Any(d => d.TrimSupported == true) ? "device TRIM supported" : (ssds.Any(d => d.TrimSupported == false) ? "device TRIM unsupported" : "device TRIM unknown");
             return new RuleEvaluation
             {
                 Meta = Meta, IsApplicable = app, ApplicabilityReason = reason,
                 AlreadyOptimal = !disabled,
                 CheckOutcome = !app ? CheckOutcome.Passed : (disabled ? CheckOutcome.FixAvailable : CheckOutcome.Passed),
-                MetricBadge = !app ? "Windows default" : (disabled ? "TRIM disabled" : "TRIM active"),
+                MetricBadge = !app ? "Policy OK" : (disabled ? "TRIM disabled" : ("NTFS TRIM active · " + devTrim)),
                 ExcludedByUser = excludedByUser,
-                CurrentStateSummary = disabled ? "NtfsDisableDeleteNotify != 0 (TRIM disabled)" : "Windows SSD TRIM active",
-                PlannedActionSummary = disabled ? "Enable SSD TRIM (NtfsDisableDeleteNotify=0)" : "No change needed"
+                CurrentStateSummary = disabled ? ("NtfsDisableDeleteNotify != 0 (" + devTrim + ")") : ("NTFS delete-notify active (" + devTrim + ")"),
+                PlannedActionSummary = disabled ? "Set NtfsDisableDeleteNotify=0 to re-enable NTFS TRIM" : "No change needed"
             };
         }
 
@@ -1699,10 +1720,10 @@ namespace Eve.Core
         {
             var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
             if (!mutator.IsElevated && !dryRun) { res.Success = false; res.Message = "Requires Administrator privileges."; return res; }
-            if (model.Capabilities.Os.TrimDisabled != true) { res.Success = true; res.Skipped = true; res.Message = "SSD TRIM already enabled."; return res; }
+            if (model.Capabilities.Os.TrimDisabled != true) { res.Success = true; res.Skipped = true; res.Message = "NTFS TRIM policy already enabled."; return res; }
             res.Changes.Add(mutator.WriteRegistry(RegistryHive.LocalMachine, FsKey, "NtfsDisableDeleteNotify", 0, RegistryValueKind.DWord, dryRun));
             res.Success = true;
-            res.Message = dryRun ? "[Dry-Run] Would enable NTFS SSD TRIM (NtfsDisableDeleteNotify=0)." : "Enabled NTFS SSD TRIM (NtfsDisableDeleteNotify=0).";
+            res.Message = dryRun ? "[Dry-Run] Would enable NTFS TRIM policy (NtfsDisableDeleteNotify=0)." : "Enabled NTFS TRIM policy (NtfsDisableDeleteNotify=0).";
             res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
             return res;
         }
@@ -1713,7 +1734,7 @@ namespace Eve.Core
         }
     }
 
-    // STAGE 7: Windows 11 22H2+ Global Optimizations for Windowed Games + VRR preference (non-destructive merge)
+    // STAGE 7: Windows 11 22H2+ Global Optimizations for Windowed Games (never infers VRR from RefreshHz alone!)
     public class WindowedGameOptimizationsRule : IOptimizationRule
     {
         const string PrefsKey = @"Software\Microsoft\DirectX\UserGpuPreferences";
@@ -1729,11 +1750,11 @@ namespace Eve.Core
                 OutcomeGroup = "Smoother gaming",
                 Title = "Enable Windows 11 Optimizations for Windowed Games",
                 VerifiedConditionTitle = "Win11 Optimizations for Windowed Games active",
-                Summary = "Enables global DX10/DX11 Flip-Model upgrades (and VRR optimization on >=100 Hz displays) while preserving existing DirectX flags like AutoHDR.",
-                WhyItMatters = "Reduces borderless/windowed presentation latency across games on Windows 11 22H2+ without needing per-game manual shortcuts.",
-                TechnicalDetail = "Non-destructively merges SwapEffectUpgradeEnable=1 (and VRROptimizeEnable=1 on high-refresh displays) into HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences\\DirectXUserGlobalSettings.",
-                ExpectedBenefit = "Lower windowed/borderless presentation latency and smoother variable refresh rate pacing.",
-                Tradeoff = "Reversible HKCU preference; existing custom flags are kept intact.",
+                Summary = "Enables global DX10/DX11 Flip-Model upgrades in DirectXUserGlobalSettings while preserving existing preferences (only sets VRR flag when VRR support is confirmed).",
+                WhyItMatters = "Reduces windowed/borderless composition latency on Windows 11 22H2+ without assuming VRR on unsupported displays.",
+                TechnicalDetail = "Merges SwapEffectUpgradeEnable=1 (plus VRROptimizeEnable=1 ONLY when VrrSupported==true) into HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences\\DirectXUserGlobalSettings.",
+                ExpectedBenefit = "Lower borderless/windowed presentation latency with existing flags intact.",
+                Tradeoff = "Reversible HKCU preference.",
                 Class = InterventionClass.Optional,
                 Risk = RiskLevel.Low,
                 Evidence = EvidenceQuality.High,
@@ -1785,8 +1806,9 @@ namespace Eve.Core
             model.Capabilities.DirectXFlipPreferences.TryGetValue(GlobalVal, out cur);
             var list = DirectXFlipModelRule.ParsePrefs(cur);
             UpsertPref(list, "SwapEffectUpgradeEnable", "1");
-            bool highHz = model.Capabilities.Displays != null && model.Capabilities.Displays.Any(d => d.RefreshHz >= 100);
-            if (highHz && !list.Any(kv => kv.Key.Equals("VRROptimizeEnable", StringComparison.OrdinalIgnoreCase)))
+            // Never infer VRR from RefreshHz >= 100! Only set VRROptimizeEnable=1 when actual VRR capability is confirmed.
+            bool confirmedVrr = model.Capabilities.Displays != null && model.Capabilities.Displays.Any(d => d.VrrSupported == true);
+            if (confirmedVrr && !list.Any(kv => kv.Key.Equals("VRROptimizeEnable", StringComparison.OrdinalIgnoreCase)))
                 UpsertPref(list, "VRROptimizeEnable", "1");
             string merged = string.Join(";", list.Select(kv => kv.Key + "=" + kv.Value)) + ";";
             res.Changes.Add(mutator.WriteRegistry(RegistryHive.CurrentUser, PrefsKey, GlobalVal, merged, RegistryValueKind.String, dryRun));
@@ -1811,6 +1833,191 @@ namespace Eve.Core
             if (after.DirectXFlipPreferences.TryGetValue(GlobalVal, out raw) && DirectXFlipModelRule.HasSwapEffectUpgrade(raw))
                 return VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
             return VerificationOutcome.ConfigurationFailed;
+        }
+    }
+
+    // STAGE 7: Hybrid-GPU Discrete Routing for discovered games on dual-GPU laptops (never alters single-GPU systems)
+    public class HybridGpuRoutingRule : IOptimizationRule, IScopedVerification
+    {
+        const string PrefsKey = @"Software\Microsoft\DirectX\UserGpuPreferences";
+        public RuleMetadata Meta { get; private set; }
+        public HybridGpuRoutingRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "gfx.hybrid_gpu_routing",
+                StageNumber = 7,
+                Domain = "Applications & Workloads",
+                OutcomeGroup = "Smoother gaming",
+                Title = "Route discovered games to discrete GPU (Hybrid laptops)",
+                VerifiedConditionTitle = "Hybrid GPU routing preferences verified",
+                Summary = "On systems with both integrated and discrete GPUs, ensures discovered games default to the discrete GPU without overwriting explicit user choices.",
+                WhyItMatters = "Prevents games from accidentally rendering on the integrated GPU after driver resets.",
+                TechnicalDetail = "Adds GpuPreference=2 strictly on dual-GPU systems for discovered exes lacking an explicit GpuPreference key.",
+                ExpectedBenefit = "Avoids integrated-GPU fallback FPS losses.",
+                Tradeoff = "Optional; reversible per-game HKCU preference.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 40,
+                RequiresAdmin = false,
+                RequiresRestart = false
+            };
+        }
+
+        static bool IsHybridGpuSystem(SystemCapabilities cap)
+        {
+            return cap != null && cap.Gpus != null && cap.Gpus.Any(g => g.IsIntegrated) && cap.Gpus.Any(g => !g.IsIntegrated);
+        }
+
+        static List<string> GetUnroutedGames(SystemCapabilities cap)
+        {
+            var list = new List<string>();
+            if (!IsHybridGpuSystem(cap)) return list;
+            foreach (var exe in cap.DiscoveredGameExes)
+            {
+                string raw = "";
+                cap.DirectXFlipPreferences.TryGetValue(exe, out raw);
+                bool hasPref = DirectXFlipModelRule.ParsePrefs(raw).Any(kv => kv.Key.Equals("GpuPreference", StringComparison.OrdinalIgnoreCase));
+                if (!hasPref) list.Add(exe);
+            }
+            return list;
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            if (!IsHybridGpuSystem(model.Capabilities) || model.Capabilities.DiscoveredGameExes.Count == 0)
+            {
+                reason = "Requires both integrated and discrete GPUs with discovered game executables.";
+                return false;
+            }
+            reason = "Hybrid dual-GPU system with discovered games.";
+            return true;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            var unrouted = GetUnroutedGames(model.Capabilities);
+            bool opt = !app || unrouted.Count == 0;
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = opt,
+                CheckOutcome = opt ? CheckOutcome.Passed : CheckOutcome.FixAvailable,
+                MetricBadge = !app ? "Single GPU" : (unrouted.Count == 0 ? "Routed" : (unrouted.Count + " game(s) unrouted")),
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = !app ? "Not a dual-GPU system" : (unrouted.Count == 0 ? "Discovered games have explicit GPU routing" : (unrouted.Count + " game(s) rely on auto iGPU/dGPU selection")),
+                PlannedActionSummary = opt ? "No change needed" : ("Merge GpuPreference=2 for " + unrouted.Count + " discovered game(s)")
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            var unrouted = GetUnroutedGames(model.Capabilities);
+            if (unrouted.Count == 0) { res.Success = true; res.Skipped = true; res.Message = "No unrouted games."; return res; }
+            foreach (var exe in unrouted)
+            {
+                string existing = "";
+                model.Capabilities.DirectXFlipPreferences.TryGetValue(exe, out existing);
+                var list = DirectXFlipModelRule.ParsePrefs(existing);
+                list.Add(new KeyValuePair<string, string>("GpuPreference", "2"));
+                string merged = string.Join(";", list.Select(kv => kv.Key + "=" + kv.Value)) + ";";
+                res.Changes.Add(mutator.WriteRegistry(RegistryHive.CurrentUser, PrefsKey, exe, merged, RegistryValueKind.String, dryRun));
+            }
+            res.Success = true;
+            res.Message = dryRun ? ("[Dry-Run] Would route " + unrouted.Count + " game(s) to discrete GPU.") : ("Merged GpuPreference=2 for " + unrouted.Count + " game(s).");
+            res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            return GetUnroutedGames(after).Count == 0 ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
+        }
+
+        public OperationVerification VerifyScoped(SystemCapabilities before, SystemCapabilities after, RuleExecutionResult result)
+        {
+            if (after == null) return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Unverified, Detail = "No post-change capabilities available." };
+            foreach (var ch in result.Changes)
+            {
+                string val;
+                if (!after.DirectXFlipPreferences.TryGetValue(ch.ValueName, out val) ||
+                    !DirectXFlipModelRule.ParsePrefs(val).Any(kv => kv.Key.Equals("GpuPreference", StringComparison.OrdinalIgnoreCase) && kv.Value == "2"))
+                    return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Failed, Detail = "GpuPreference=2 missing for " + System.IO.Path.GetFileName(ch.ValueName) };
+            }
+            return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Verified, Detail = "Discrete GPU preference verified." };
+        }
+    }
+
+    // STAGE 5: Optional Windows Diagnostics Telemetry Service Reduction (DiagTrack)
+    public class DiagTrackTelemetryRule : IOptimizationRule
+    {
+        const string SvcKey = @"SYSTEM\CurrentControlSet\Services\DiagTrack";
+        public RuleMetadata Meta { get; private set; }
+        public DiagTrackTelemetryRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "debloat.background_diagtrack",
+                StageNumber = 5,
+                Domain = "Windows & Background",
+                OutcomeGroup = "Lower background usage",
+                Title = "Disable Windows background telemetry service (DiagTrack)",
+                VerifiedConditionTitle = "Background DiagTrack telemetry is disabled",
+                Summary = "Stops Connected User Experiences and Telemetry (DiagTrack) from running periodic background disk and network uploads.",
+                WhyItMatters = "Reduces minor background CPU, disk, and network wakeups without affecting gaming, security updates, or Windows Defender.",
+                TechnicalDetail = "Sets HKLM\\SYSTEM\\CurrentControlSet\\Services\\DiagTrack\\Start = 4 (Disabled); Undo restores exact original Start value.",
+                ExpectedBenefit = "Lower idle background telemetry activity.",
+                Tradeoff = "Optional; disables Windows diagnostic feedback submissions until Undo.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.Moderate,
+                ExecutionTier = 55,
+                RequiresAdmin = true,
+                RequiresRestart = false
+            };
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            bool has = model.Capabilities.Os.DiagTrackDisabled.HasValue;
+            reason = has ? "DiagTrack service Start state detected." : "DiagTrack service state not flagged.";
+            return has;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            bool active = app && model.Capabilities.Os.DiagTrackDisabled == false;
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = !active,
+                CheckOutcome = !app ? CheckOutcome.Passed : (active ? CheckOutcome.FixAvailable : CheckOutcome.Passed),
+                MetricBadge = active ? "Service enabled" : "Disabled",
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = active ? "DiagTrack background telemetry service enabled" : "DiagTrack background telemetry disabled",
+                PlannedActionSummary = active ? "Disable DiagTrack background service (optional HKLM)" : "No change needed"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            if (!mutator.IsElevated && !dryRun) { res.Success = false; res.Message = "Requires Administrator privileges."; return res; }
+            if (model.Capabilities.Os.DiagTrackDisabled != false) { res.Success = true; res.Skipped = true; res.Message = "DiagTrack already disabled."; return res; }
+            res.Changes.Add(mutator.WriteRegistry(RegistryHive.LocalMachine, SvcKey, "Start", 4, RegistryValueKind.DWord, dryRun));
+            res.Success = true;
+            res.Message = dryRun ? "[Dry-Run] Would disable DiagTrack telemetry service." : "Disabled DiagTrack background telemetry service (reversible).";
+            res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            return (after != null && after.Os.DiagTrackDisabled == true) ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
         }
     }
 }

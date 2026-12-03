@@ -25,8 +25,8 @@ namespace Eve.Core
 
         static readonly HashSet<string> AllowedSensorKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "gpu.temp_c", "gpu.power_w", "gpu.clock_mhz", "gpu.mem_clock_mhz", "gpu.util_pct", "gpu.enc_pct", "gpu.pstate",
-            "gpu.thermal_throttle", "gpu.win_engine_3d_pct", "gpu.win_engine_encode_pct", "sys.dpc_time_pct", "sys.interrupt_time_pct"
+            "gpu.temp_c", "gpu.power_w", "gpu.clock_mhz", "gpu.mem_clock_mhz", "gpu.util_pct", "gpu.enc_pct", "gpu.vram_used_pct",
+            "gpu.pstate", "gpu.thermal_throttle", "gpu.win_engine_3d_pct", "gpu.win_engine_encode_pct", "sys.dpc_time_pct", "sys.interrupt_time_pct"
         };
 
         static readonly HashSet<string> AllowedGpuPrefKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -95,6 +95,8 @@ namespace Eve.Core
             o.IsThermallyConstrained = src.IsThermallyConstrained;
             o.TotalRamGB = src.TotalRamGB;
             o.AvailableRamGB = src.AvailableRamGB;
+            o.TotalCommitLimitGB = src.TotalCommitLimitGB;
+            o.AvailableCommitGB = src.AvailableCommitGB;
             o.RamSpeedMHz = src.RamSpeedMHz;
 
             o.Cpu = new CpuInfo
@@ -132,7 +134,9 @@ namespace Eve.Core
                     EncPct = g.EncPct,
                     ThrottleReasonHex = Regex.IsMatch(g.ThrottleReasonHex ?? "", "^0x[0-9A-Fa-f]{1,16}$") ? g.ThrottleReasonHex : "",
                     IsThermallyThrottled = g.IsThermallyThrottled,
-                    MsiCustomAffinity = g.MsiCustomAffinity
+                    MsiCustomAffinity = g.MsiCustomAffinity,
+                    VramTotalMB = g.VramTotalMB,
+                    VramUsedMB = g.VramUsedMB
                 };
                 foreach (var p in (g.ActiveGpuProcesses ?? new List<GpuProcessActivity>()))
                     ng.ActiveGpuProcesses.Add(new GpuProcessActivity
@@ -146,11 +150,11 @@ namespace Eve.Core
 
             int di = 0;
             foreach (var d in src.Displays)
-                o.Displays.Add(new DisplayDeviceInfo { Name = "Display " + (++di), Width = d.Width, Height = d.Height, RefreshHz = d.RefreshHz, IsPrimary = d.IsPrimary });
+                o.Displays.Add(new DisplayDeviceInfo { Name = "Display " + (++di), Width = d.Width, Height = d.Height, RefreshHz = d.RefreshHz, IsPrimary = d.IsPrimary, VrrSupported = d.VrrSupported });
 
             int dr = 0;
             foreach (var d in src.Drives)
-                o.Drives.Add(new StorageInfo { DriveLetter = "Drive" + (++dr), MediaType = SafeText(d.MediaType, "Unknown"), SizeGB = d.SizeGB, FreeGB = d.FreeGB, HealthStatus = SafeText(d.HealthStatus, "Unknown") });
+                o.Drives.Add(new StorageInfo { DriveLetter = "Drive" + (++dr), DiskNumber = d.DiskNumber, MediaType = SafeText(d.MediaType, "Unknown"), BusType = SafeText(d.BusType, "Unknown"), SizeGB = d.SizeGB, FreeGB = d.FreeGB, HealthStatus = SafeText(d.HealthStatus, "Unknown"), TrimSupported = d.TrimSupported });
 
             int ni = 0;
             foreach (var n in src.Networks)

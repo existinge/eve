@@ -509,12 +509,13 @@ namespace Eve.Tests
                        evGpuSat.CheckOutcome == CheckOutcome.MeasurementNeeded && evGpuSat.AlreadyOptimal,
                     "V23. Experimental timer rule withholds changes when variance overlaps RAM pressure or GPU saturation", "");
 
-                // V24. Expanded hardware-adaptive tuning (FSO restore, MPO restore, SSD TRIM, Win11 Windowed Opt + VRR)
+                // V24. PRAXIS rules & corrected assumptions (FSO Optional, MPO policy, TRIM vs device, Windowed Opt never infers VRR from Hz alone)
                 var cap24 = BaseDesktop("V24", true);
                 cap24.Os.FseGloballyDisabled = true;
                 cap24.Os.MpoDisabled = true;
                 cap24.Os.TrimDisabled = true;
                 cap24.Os.Win11WindowedGamesEnabled = false;
+                cap24.Displays[0].VrrSupported = null; // 144Hz display WITHOUT confirmed VRR!
                 cap24.DirectXFlipPreferences["DirectXUserGlobalSettings"] = "AutoHDR=1;";
                 var m24 = new MockMutator();
                 m24.WriteRegistry(RegistryHive.CurrentUser, @"System\GameConfigStore", "GameDVR_FSEBehaviorMode", 2, RegistryValueKind.DWord, false);
@@ -523,6 +524,7 @@ namespace Eve.Tests
                 m24.WriteRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings", "AutoHDR=1;", RegistryValueKind.String, false);
                 var eng24 = new TrueTunerEngine(new MockProbe { Cap = cap24 }, m24, Path.Combine(testRoot, "s24.json"));
                 var rep24 = eng24.ScanAndPlan();
+                bool fsoIsOptional = rep24.Evaluations.First(e => e.Meta.Id == "gfx.fullscreen_optimizations").Meta.Class == InterventionClass.Optional;
                 var mf24 = FixCompiler.Compile(rep24, new[] { "gfx.fullscreen_optimizations", "gfx.mpo_default", "storage.trim_enabler", "gfx.windowed_game_optimizations" }, false);
                 eng24.ExecuteManifest(mf24);
                 object fseRead; RegistryValueKind fseK;
@@ -530,10 +532,91 @@ namespace Eve.Tests
                 bool mpoRemoved = !m24.TryReadRegistry(RegistryHive.LocalMachine, @"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", out fseRead, out fseK);
                 bool trimZero = (int)m24.Reg[RegistryHive.LocalMachine + @"\SYSTEM\CurrentControlSet\Control\FileSystem\NtfsDisableDeleteNotify"] == 0;
                 string win11Pref = m24.Reg[RegistryHive.CurrentUser + @"\Software\Microsoft\DirectX\UserGpuPreferences\DirectXUserGlobalSettings"].ToString();
+                bool noFalseVrr = !win11Pref.Contains("VRROptimizeEnable");
                 eng24.RollbackSession();
                 bool fseRestoredOnUndo = m24.TryReadRegistry(RegistryHive.CurrentUser, @"System\GameConfigStore", "GameDVR_FSEBehaviorMode", out fseRead, out fseK) && (int)fseRead == 2;
-                assert(mf24.Operations.Count == 4 && fseRemoved && mpoRemoved && trimZero && win11Pref.Contains("AutoHDR=1") && win11Pref.Contains("SwapEffectUpgradeEnable=1") && win11Pref.Contains("VRROptimizeEnable=1") && fseRestoredOnUndo,
-                    "V24. Expanded tuning rules (FSO, MPO, TRIM, Win11 Windowed Opt+VRR) apply & roll back cleanly", "");
+                assert(fsoIsOptional && mf24.Operations.Count == 4 && fseRemoved && mpoRemoved && trimZero && win11Pref.Contains("AutoHDR=1") && win11Pref.Contains("SwapEffectUpgradeEnable=1") && noFalseVrr && fseRestoredOnUndo,
+                    "V24. Corrected FSO/MPO/TRIM/Windowed Opt rules apply, avoid false VRR inference from Hz, & roll back cleanly", "");
+
+                // V26. Unfamiliar Hybrid Intel+NVIDIA Laptop (Understand -> Investigate -> Tune -> Verify)
+                var cap26 = new SystemCapabilities
+                {
+                    MachineFingerprint = "V26-Unfamiliar-Laptop",
+                    FormFactor = FormFactor.Laptop,
+                    TotalRamGB = 16, AvailableRamGB = 11.2,
+                    Cpu = new CpuInfo { Name = "Intel Core i7-13700H", Vendor = "Intel", PhysicalCores = 14, LogicalThreads = 20, IsHybrid = true },
+                    Gpus = new List<GpuInfo>
+                    {
+                        new GpuInfo { Name = "Intel(R) Iris(R) Xe Graphics", Vendor = "Intel", IsIntegrated = true },
+                        new GpuInfo { Name = "NVIDIA GeForce RTX 4060 Laptop GPU", Vendor = "NVIDIA", IsIntegrated = false, PcieGenCurrent = 4, PcieWidthCurrent = 8, PowerDrawW = 14, TempC = 49, UtilPct = 2 }
+                    },
+                    Displays = new List<DisplayDeviceInfo> { new DisplayDeviceInfo { Name = "eDP1", Width = 2560, Height = 1600, RefreshHz = 165, IsPrimary = true } },
+                    Drives = new List<StorageInfo> { new StorageInfo { DriveLetter = "C", MediaType = "SSD", BusType = "NVMe", SizeGB = 1000, FreeGB = 420, HealthStatus = "Unknown" } },
+                    Networks = new List<NetworkInfo> { new NetworkInfo { Name = "Wi-Fi", IsEthernet = false, LinkSpeed = "1.2 Gbps" } },
+                    Os = new OsInfo { BuildNumber = 22631, ActivePowerPlanGuid = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", ActivePowerPlanName = "High performance", GameModeEnabled = true, GameDvrEnabled = false, DiagTrackDisabled = false, TrimDisabled = false, IsElevated = true },
+                    DiscoveredGameExes = new List<string> { @"D:\Games\Valorant.exe" },
+                    DirectXFlipPreferences = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { { @"D:\Games\Valorant.exe", "AutoHDR=1;" } }
+                };
+                var m26 = new MockMutator { PowerPlan = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" };
+                m26.WriteRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", @"D:\Games\Valorant.exe", "AutoHDR=1;", RegistryValueKind.String, false);
+                m26.WriteRegistry(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Services\DiagTrack", "Start", 2, RegistryValueKind.DWord, false);
+                var eng26 = new TrueTunerEngine(new DynamicProbe { DiscoverFunc = () => cap26 }, m26, Path.Combine(testRoot, "s26.json"));
+                var rep26 = eng26.ScanAndPlan();
+                var invCpu26 = eng26.RunInvestigation("inv.processor_and_scheduling");
+                bool storageUnknownNotHealthy = !rep26.Evaluations.First(e => e.Meta.Id == "storage.headroom").CurrentStateSummary.Contains("look healthy");
+                var mf26 = FixCompiler.Compile(rep26, new[] { "os.power_plan", "gfx.hybrid_gpu_routing", "debloat.background_diagtrack", "cpu.timer_and_throttling" }, false);
+                eng26.ExecuteManifest(mf26);
+                string valPref26 = m26.Reg[RegistryHive.CurrentUser + @"\Software\Microsoft\DirectX\UserGpuPreferences\D:\Games\Valorant.exe"].ToString();
+                assert(invCpu26.Completed && storageUnknownNotHealthy &&
+                       mf26.Operations.Count == 3 && mf26.Rejected.Any(x => x.RuleId == "cpu.timer_and_throttling") &&
+                       m26.PowerPlan.StartsWith("381b4222") && valPref26.Contains("GpuPreference=2") && valPref26.Contains("AutoHDR=1") &&
+                       (int)m26.Reg[RegistryHive.LocalMachine + @"\SYSTEM\CurrentControlSet\Services\DiagTrack\Start"] == 4,
+                    "V26. Unfamiliar Hybrid Laptop: Understand->Investigate->Tune->Verify preserves AutoHDR, skips desktop timer, & respects Unknown health", "");
+
+                // V27. Unfamiliar Compact AMD Mini-PC (High VRAM + MPO disabled + Elevated temp WITHOUT throttle + TRIM disabled)
+                var cap27 = new SystemCapabilities
+                {
+                    MachineFingerprint = "V27-Compact-AMD",
+                    FormFactor = FormFactor.Desktop,
+                    TotalRamGB = 16, AvailableRamGB = 10.5,
+                    Cpu = new CpuInfo { Name = "AMD Ryzen 5 5600", Vendor = "AMD", PhysicalCores = 6, LogicalThreads = 12 },
+                    Gpus = new List<GpuInfo>
+                    {
+                        new GpuInfo { Name = "AMD Radeon RX 6500 XT", Vendor = "AMD", IsIntegrated = false, PcieGenCurrent = 4, PcieWidthCurrent = 4, PowerDrawW = 55, PowerLimitW = 107, TempC = 78, UtilPct = 82, IsThermallyThrottled = false, VramTotalMB = 4096, VramUsedMB = 3780 }
+                    },
+                    Displays = new List<DisplayDeviceInfo> { new DisplayDeviceInfo { Name = "HDMI", Width = 1920, Height = 1080, RefreshHz = 144, IsPrimary = true } },
+                    Drives = new List<StorageInfo> { new StorageInfo { DriveLetter = "C", MediaType = "SSD", BusType = "NVMe", SizeGB = 500, FreeGB = 220, HealthStatus = "Healthy", TrimSupported = true } },
+                    Os = new OsInfo { BuildNumber = 22631, ActivePowerPlanGuid = "381b4222-f694-41f0-9685-ff5bb260df2e", ActivePowerPlanName = "Balanced", MpoDisabled = true, TrimDisabled = true, GameModeEnabled = true, GameDvrEnabled = false, IsElevated = true }
+                };
+                var m27 = new MockMutator();
+                m27.WriteRegistry(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisableDeleteNotify", 1, RegistryValueKind.DWord, false);
+                var eng27 = new TrueTunerEngine(new MockProbe { Cap = cap27 }, m27, Path.Combine(testRoot, "s27.json"));
+                var rep27 = eng27.ScanAndPlan();
+                var invGpu27 = eng27.RunInvestigation("inv.gpu_activity");
+                var invCool27 = eng27.RunInvestigation("inv.cooling_efficiency");
+                var invStor27 = eng27.RunInvestigation("inv.storage_and_trim");
+                eng27.Tune(false, false);
+                assert(invGpu27.AttributedCauses.Any(c => c.Contains("VRAM")) && invGpu27.AttributedCauses.Any(c => c.Contains("MPO")) &&
+                       invCool27.OutcomeKind == InvestigationOutcomeKind.ReasonableBehaviorConfirmed &&
+                       invStor27.RecommendedRuleId == "storage.trim_enabler" &&
+                       (int)m27.Reg[RegistryHive.LocalMachine + @"\SYSTEM\CurrentControlSet\Control\FileSystem\NtfsDisableDeleteNotify"] == 0,
+                    "V27. Unfamiliar AMD Mini-PC: distinguishes 78C non-throttled load, flags narrow x4 & 92% VRAM & MPO, and fixes TRIM",
+                    string.Format("vram={0} mpo={1} cool={2} stor={3} trim={4}",
+                        invGpu27.AttributedCauses.Any(c => c.Contains("VRAM")),
+                        invGpu27.AttributedCauses.Any(c => c.Contains("MPO")),
+                        invCool27.OutcomeKind,
+                        invStor27.RecommendedRuleId,
+                        m27.Reg[RegistryHive.LocalMachine + @"\SYSTEM\CurrentControlSet\Control\FileSystem\NtfsDisableDeleteNotify"]));
+
+                // V28. PRAXIS natural verification phrasing, unambiguous coverage labels, & actionable MeasurementNeeded controls
+                string humVer = TrueTunerEngine.HumanizeVerification(VerificationOutcome.ConfigVerifiedPerformanceUnmeasured);
+                bool noRawEnum = !humVer.Contains("ConfigVerifiedPerformanceUnmeasured") && humVer.Contains("Settings verified");
+                bool noAmbiguousPartial = !rep27.Model.Stages.Any(st => st.Summary.Contains("Partial (2/2)") || st.Summary.Contains("("));
+                bool hasMeasAction = rep26.Model.Stages.First(s => s.StageNumber == 3).Checks.Any(c => c.CheckId == "gfx.cooling_efficiency" && c.CanMeasure && c.MeasureActionId == "measure.cooling") &&
+                                     rep26.Model.Stages.First(s => s.StageNumber == 7).Checks.Any(c => c.CheckId == "app.presentmon_workload" && c.CanMeasure && c.MeasureActionId == "measure.frame_pacing");
+                string coolRunMsg = eng27.ExecuteMeasurementAction("measure.cooling");
+                assert(noRawEnum && noAmbiguousPartial && hasMeasAction && coolRunMsg.Contains("78.0"),
+                    "V28. Natural verification language, unambiguous coverage labels, & executable measurement controls work cleanly", "");
 
                 // V25. Real non-mock Windows integration test (Live Probe, DPAPI+File.Replace, ACL audit, Ephemeral HKCU Win32 Registry)
                 FixCompiler.DataDir = origDataDir;

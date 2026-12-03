@@ -135,6 +135,7 @@ namespace Eve.Ui
         bool _transparency = true;
         bool _ignoredExpanded = false;
         bool _justAppliedFixes = false;
+        bool _hasInitialExpand = false;
 
         static readonly MFontFamily UiFont = new MFontFamily("Segoe UI Variable Text, Segoe UI");
         static readonly MFontFamily FluentIcons = new MFontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
@@ -235,7 +236,7 @@ namespace Eve.Ui
 
             stack.Children.Add(new Border { Height = 1, Background = BrDivider, Margin = new Thickness(0, 0, 0, 6) });
 
-            // Scrollable unified checklist (Focusable = false eliminates dotted outline; preserves scroll offset on updates)
+            // Scrollable unified checklist with restrained Acrylic-compatible scrollbar (no bright Win32 chrome)
             _scroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -243,6 +244,7 @@ namespace Eve.Ui
                 Margin = new Thickness(0, 0, 0, 10),
                 Focusable = false
             };
+            _scroll.Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar), CreateRestrainedScrollBarStyle());
             _stageStack = new StackPanel();
             _scroll.Content = _stageStack;
             stack.Children.Add(_scroll);
@@ -311,6 +313,24 @@ namespace Eve.Ui
         }
 
         // Accessible keyboard-only subtle rounded focus ring (replaces ugly native dotted outline)
+        Style CreateRestrainedScrollBarStyle()
+        {
+            string argb = _lightTheme ? "#3F1E242E" : "#48EBF2FA";
+            string xaml =
+                "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='ScrollBar'>" +
+                "<Setter Property='Width' Value='6'/>" +
+                "<Setter Property='MinWidth' Value='6'/>" +
+                "<Setter Property='Background' Value='Transparent'/>" +
+                "<Setter Property='Template'><Setter.Value>" +
+                "<ControlTemplate TargetType='ScrollBar'>" +
+                "<Track x:Name='PART_Track' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' IsDirectionReversed='True'>" +
+                "<Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType='Thumb'>" +
+                "<Border CornerRadius='3' Background='" + argb + "' Margin='1,2,1,2'/>" +
+                "</ControlTemplate></Thumb.Template></Thumb></Track.Thumb>" +
+                "</Track></ControlTemplate></Setter.Value></Setter></Style>";
+            return (Style)System.Windows.Markup.XamlReader.Parse(xaml);
+        }
+
         Style CreateAccessibleFocusStyle()
         {
             var st = new Style();
@@ -426,22 +446,67 @@ namespace Eve.Ui
                         return;
                     }
                     _lastReport = t.Result;
-                    // Auto-expand stages with active investigations or fixes ready (keep healthy stages compact)
-                    _expandedStages.Clear();
-                    _selectedFixIds.Clear();
-                    foreach (var st in _lastReport.Model.Stages)
+                    // Auto-expand open stages on first load ONLY; preserve user's expanded stages & selections thereafter
+                    var availableFixIds = new HashSet<string>(_lastReport.Model.Stages.SelectMany(s => s.Checks).Where(c => c.IsFix).Select(c => c.ActionId), StringComparer.OrdinalIgnoreCase);
+                    _selectedFixIds.RemoveWhere(id => !availableFixIds.Contains(id));
+                    if (!_hasInitialExpand)
                     {
-                        if (st.Status == StageStatus.Investigate || st.Status == StageStatus.FixAvailable)
-                            _expandedStages.Add(st.StageNumber);
-                        foreach (var chk in st.Checks)
-                            if (chk.IsFix && chk.IsAutoSelected && _lastReport.Condition != SystemCondition.AttentionNeeded)
-                                _selectedFixIds.Add(chk.ActionId);
+                        _expandedStages.Clear();
+                        _selectedFixIds.Clear();
+                        _hasInitialExpand = true;
+                        foreach (var st in _lastReport.Model.Stages)
+                        {
+                            if (st.Status == StageStatus.Investigate || st.Status == StageStatus.FixAvailable)
+                                _expandedStages.Add(st.StageNumber);
+                            foreach (var chk in st.Checks)
+                                if (chk.IsFix && chk.IsAutoSelected && _lastReport.Condition != SystemCondition.AttentionNeeded)
+                                    _selectedFixIds.Add(chk.ActionId);
+                        }
                     }
 
                     RenderReport(_lastReport);
                     EmitTrayState(MapReportToTrayState(_lastReport));
                     UpdateLayout();
                     if (!_poppedOut) PositionAboveTray();
+                }));
+            });
+        }
+
+        void RunMeasurementAsync(string measureActionId, int stageNumber)
+        {
+            if (_busy) return;
+            _busy = true;
+            _primaryBtn.IsEnabled = false;
+            _subtext.Text = measureActionId == "measure.frame_pacing"
+                ? "Measuring frame pacing with PresentMon..."
+                : "Measuring sustained thermal & load behavior...";
+            EmitTrayState(TrayVisualState.Investigating);
+
+            Task.Run(() =>
+            {
+                string msg = _engine.ExecuteMeasurementAction(measureActionId);
+                var rep = _engine.ScanAndPlan(null, OperationMode.ActiveInvestigation);
+                return Tuple.Create(msg, rep);
+            }).ContinueWith(t =>
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _busy = false;
+                    _primaryBtn.IsEnabled = true;
+                    if (t.Exception == null && t.Result != null)
+                    {
+                        _lastReport = t.Result.Item2;
+                        _expandedStages.Add(stageNumber);
+                        RenderReport(_lastReport);
+                        if (!string.IsNullOrEmpty(t.Result.Item1)) _subtext.Text = t.Result.Item1;
+                        EmitTrayState(MapReportToTrayState(_lastReport));
+                        UpdateLayout();
+                        if (!_poppedOut) PositionAboveTray();
+                    }
+                    else
+                    {
+                        EmitTrayState(TrayVisualState.Failed);
+                    }
                 }));
             });
         }
@@ -637,14 +702,13 @@ namespace Eve.Ui
             _undoBtn.Visibility = hasRollback ? Visibility.Visible : Visibility.Collapsed;
             _undoBtn.Content = unresolvedRec ? "Retry Undo" : "Undo";
 
-            double ramMb = Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024.0);
             string opText = r.Operation == OperationMode.ActiveInvestigation
                 ? "Investigation updated"
                 : (unresolvedRec
                     ? "Recovery required — tuning paused"
-                    : (activeSess != null ? "Changes applied (" + _engine.State.LastVerification + ")" : "No changes applied"));
+                    : (activeSess != null ? TrueTunerEngine.HumanizeVerification(_engine.State.LastVerification) : "No active changes"));
             if (!string.IsNullOrEmpty(_engine.StateLoadWarning)) opText = _engine.StateLoadWarning;
-            _footerMeta.Text = string.Format("{0}\n{1:0.0} MB memory usage", opText, ramMb);
+            _footerMeta.Text = opText;
 
             _stageStack.Children.Clear();
 
@@ -731,7 +795,13 @@ namespace Eve.Ui
                 _stageStack.Children.Add(BuildIgnoredSection(r));
             }
             if (_scroll != null && savedScroll > 0)
-                _scroll.ScrollToVerticalOffset(savedScroll);
+            {
+                double restore = savedScroll;
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+                {
+                    if (_scroll != null) _scroll.ScrollToVerticalOffset(restore);
+                }));
+            }
         }
 
         UIElement BuildIgnoredSection(EngineReport r)
@@ -910,8 +980,8 @@ namespace Eve.Ui
                     {
                         Background = BrSubtleTint,
                         CornerRadius = new CornerRadius(8),
-                        Padding = new Thickness(10, 8, 10, 8),
-                        Margin = new Thickness(0, 0, 0, 8)
+                        Padding = new Thickness(10, 7, 10, 7),
+                        Margin = new Thickness(0, 0, 0, 6)
                     };
                     var cs = new StackPanel();
                     if (chk.IsFix)
@@ -973,23 +1043,34 @@ namespace Eve.Ui
                         });
                     }
 
-                    // Show completed investigation conclusion if available for this check!
+                    // Show completed investigation conclusion if available for this check (concise, avoid duplicating title)
                     var completedInv = r.Model.Investigations.FirstOrDefault(iv => iv.InvestigationId == chk.ActionId && iv.Completed);
                     string bodyText = completedInv != null ? completedInv.Conclusion : chk.Summary;
-                    cs.Children.Add(new TextBlock
+                    if (!string.IsNullOrEmpty(bodyText) && !string.Equals(bodyText.Trim(), chk.Title.Trim(), StringComparison.OrdinalIgnoreCase))
                     {
-                        Text = bodyText,
-                        FontSize = 11,
-                        Foreground = BrSubText,
-                        TextWrapping = TextWrapping.Wrap,
-                        Margin = new Thickness(0, 0, 0, 6)
-                    });
+                        cs.Children.Add(new TextBlock
+                        {
+                            Text = bodyText,
+                            FontSize = 11,
+                            Foreground = BrSubText,
+                            TextWrapping = TextWrapping.Wrap,
+                            Margin = new Thickness(0, 0, 0, 5)
+                        });
+                    }
 
                     var actionRow = new DockPanel();
                     if (chk.IsInvestigation && completedInv == null)
                     {
                         string invId = chk.ActionId;
                         var btn = MakeCompactActionBtn("Investigate", () => RunInvestigationAsync(invId));
+                        DockPanel.SetDock(btn, Dock.Right);
+                        actionRow.Children.Add(btn);
+                    }
+                    else if (chk.CanMeasure && completedInv == null)
+                    {
+                        string mId = chk.MeasureActionId;
+                        string mLbl = !string.IsNullOrEmpty(chk.MeasureActionLabel) ? chk.MeasureActionLabel : "Measure";
+                        var btn = MakeCompactActionBtn(mLbl, () => RunMeasurementAsync(mId, stageNum));
                         DockPanel.SetDock(btn, Dock.Right);
                         actionRow.Children.Add(btn);
                     }
@@ -1136,7 +1217,7 @@ namespace Eve.Ui
                     {
                         techPanel.Children.Add(new TextBlock
                         {
-                            Text = "Contract coverage: " + st.Coverage.CoverageLabel,
+                            Text = "Coverage: " + st.Coverage.CoverageLabel,
                             FontSize = 10,
                             FontWeight = FontWeights.SemiBold,
                             Foreground = BrSubText,
@@ -1304,6 +1385,7 @@ namespace Eve.Ui
     public class EveApp : Application
     {
         static Mutex _mutex;
+        static EventWaitHandle _wakeEvent;
         Forms.NotifyIcon _tray;
         EveChecklistWindow _win;
         TrueTunerEngine _engine;
@@ -1313,7 +1395,12 @@ namespace Eve.Ui
         {
             bool created;
             _mutex = new Mutex(true, "EVE_TrueTuner_SingleInstance_v3", out created);
-            if (!created) return;
+            _wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "EVE_TrueTuner_WakeEvent_v3");
+            if (!created)
+            {
+                try { _wakeEvent.Set(); } catch { }
+                return;
+            }
             var app = new EveApp();
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             app.Run();
@@ -1326,6 +1413,14 @@ namespace Eve.Ui
             try { _engine.ReconcileInterruptedSessions(); }
             catch (Exception ex) { _engine.State.UnresolvedRecoverySummary = "Startup recovery check failed: " + ex.Message; }
             _win = new EveChecklistWindow(_engine, UpdateTrayIcon);
+            Task.Run(() =>
+            {
+                while (_wakeEvent.WaitOne())
+                {
+                    try { Dispatcher.BeginInvoke(new Action(() => { if (_win != null) _win.ShowAndRefresh(); })); }
+                    catch { break; }
+                }
+            });
 
             _tray = new Forms.NotifyIcon { Text = "EVE — Standby" };
             UpdateTrayIcon(TrayVisualState.Standby);

@@ -474,5 +474,35 @@ namespace Eve.Core
             if (lo == hi) return sorted[lo];
             return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
         }
+
+        static readonly HashSet<string> NonGameProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "dwm", "explorer", "obs64", "obs32", "chrome", "msedge", "firefox", "brave", "Discord",
+            "steam", "steamwebhelper", "EpicGamesLauncher", "RiotClientServices", "EVE", "eve-cli",
+            "NVIDIA Overlay", "svchost", "SearchHost", "ShellExperienceHost", "StartMenuExperienceHost"
+        };
+
+        public static string FindCandidateGameProcess(SystemCapabilities cap)
+        {
+            if (cap == null) return null;
+            if (cap.PrimaryGpu != null && cap.PrimaryGpu.ActiveGpuProcesses != null)
+            {
+                var gpu3D = cap.PrimaryGpu.ActiveGpuProcesses
+                    .Where(p => p.Util3DPct >= 8.0 && !string.IsNullOrEmpty(p.ProcessName) && !NonGameProcesses.Contains(p.ProcessName))
+                    .OrderByDescending(p => p.Util3DPct)
+                    .FirstOrDefault();
+                if (gpu3D != null) return gpu3D.ProcessName + ".exe";
+            }
+            if (cap.DiscoveredGameExes != null && cap.RunningProcesses != null)
+            {
+                var runSet = new HashSet<string>(cap.RunningProcesses, StringComparer.OrdinalIgnoreCase);
+                foreach (var g in cap.DiscoveredGameExes)
+                {
+                    string stem = Path.GetFileNameWithoutExtension(g);
+                    if (!string.IsNullOrEmpty(stem) && runSet.Contains(stem)) return Path.GetFileName(g);
+                }
+            }
+            return null;
+        }
     }
 }

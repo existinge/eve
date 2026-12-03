@@ -13,7 +13,9 @@ namespace Eve.Core
             "inv.gpu_activity",
             "inv.cooling_efficiency",
             "inv.network_and_peripherals",
-            "inv.memory_and_paging"
+            "inv.memory_and_paging",
+            "inv.storage_and_trim",
+            "inv.processor_and_scheduling"
         };
 
         public static InvestigationResult Run(string investigationId, SystemIntelligenceModel model, ISystemProbe probe)
@@ -23,13 +25,19 @@ namespace Eve.Core
                 return InvestigateGpuActivity(model, probe, sw);
 
             if (string.Equals(investigationId, "inv.cooling_efficiency", StringComparison.OrdinalIgnoreCase))
-                return InvestigateCoolingEfficiency(model, sw);
+                return InvestigateCoolingEfficiency(model, probe, sw);
 
             if (string.Equals(investigationId, "inv.network_and_peripherals", StringComparison.OrdinalIgnoreCase))
                 return InvestigateNetworkAndPeripherals(model, probe, sw);
 
             if (string.Equals(investigationId, "inv.memory_and_paging", StringComparison.OrdinalIgnoreCase))
                 return InvestigateMemoryAndPaging(model, sw);
+
+            if (string.Equals(investigationId, "inv.storage_and_trim", StringComparison.OrdinalIgnoreCase))
+                return InvestigateStorageAndTrim(model, sw);
+
+            if (string.Equals(investigationId, "inv.processor_and_scheduling", StringComparison.OrdinalIgnoreCase))
+                return InvestigateProcessorAndScheduling(model, sw);
 
             return new InvestigationResult
             {
@@ -155,15 +163,33 @@ namespace Eve.Core
                 res.OutcomeKind = InvestigationOutcomeKind.UserAuthorizationRequired;
             }
 
-            // 4. Multi-monitor high VRAM clock context
+            // 4. Multi-monitor high VRAM clock, VRAM occupancy, & DWM MPO state (never stop at a single factor)
             if (cap.Displays.Count > 1 && latest.MemClockMHz.HasValue && latest.MemClockMHz.Value >= 4500)
                 res.AttributedCauses.Add(string.Format("Multi-monitor topology ({0} displays) holding VRAM at {1} MHz ({2})", cap.Displays.Count, latest.MemClockMHz.Value, latest.PState));
+
+            if (latest.VramTotalMB.HasValue && latest.VramTotalMB.Value > 0 && latest.VramUsedMB.HasValue)
+            {
+                double vramPct = Math.Round(latest.VramUsedMB.Value * 100.0 / latest.VramTotalMB.Value, 1);
+                res.SupportingEvidence.Add(string.Format("VRAM usage: {0} / {1} MB ({2:0.#}%)", latest.VramUsedMB.Value, latest.VramTotalMB.Value, vramPct));
+                if (vramPct >= 85.0)
+                    res.AttributedCauses.Add(string.Format("High VRAM allocation ({0:0.#}% used) risking memory spill and frame-time stutters", vramPct));
+            }
+
+            if (cap.Os.MpoDisabled == true)
+            {
+                res.AttributedCauses.Add("DWM Multi-Plane Overlay (MPO) disabled (OverlayTestMode=5) — increases composition overhead");
+                if (string.IsNullOrEmpty(res.RecommendedRuleId))
+                {
+                    res.RecommendedRuleId = "gfx.mpo_default";
+                    res.NextActionLabel = "Optionally restore DWM Multi-Plane Overlay";
+                }
+            }
 
             if (avgUtil >= 15.0)
                 res.ContradictoryEvidence.Add("GPU is actively processing desktop/media work (" + avgUtil.ToString("0") + "% load) rather than idling.");
 
-            // Synthesize bounded resolution outcome
-            if (!string.IsNullOrEmpty(res.RecommendedRuleId))
+            // Synthesize bounded resolution outcome without declaring total efficiency from OBS alone
+            if (!string.IsNullOrEmpty(res.RecommendedRuleId) && res.RecommendedRuleId != "gfx.mpo_default")
             {
                 res.Conclusion = "Redundant capture detected alongside elevated GPU power. Resolve " + res.RecommendedRuleId + " first before altering unrelated GPU settings.";
                 res.TerminationReason = "Resolved attribution to a single justified reversible intervention.";
@@ -177,11 +203,12 @@ namespace Eve.Core
             }
             else if (obsAlreadyEfficient)
             {
-                res.OutcomeKind = InvestigationOutcomeKind.ReasonableBehaviorConfirmed;
-                res.Conclusion = string.Format("OBS encoder workload is verified efficient ({0} · {1}); current {2:0.0} W reflects active capture + {3} display(s). Note: sustained 3D gaming thermals and frame pacing still require workload measurement.",
-                    cap.ObsConfig.Encoder, cap.ObsConfig.Preset, avgPower, cap.Displays.Count);
-                res.NextActionLabel = "Encoder verified · 3D load unmeasured";
-                res.TerminationReason = "Encoder configuration verified efficient; full graphics optimization remains pending sustained 3D measurement.";
+                res.OutcomeKind = cap.Os.MpoDisabled == true ? InvestigationOutcomeKind.UserAuthorizationRequired : InvestigationOutcomeKind.ReasonableBehaviorConfirmed;
+                string extra = cap.Os.MpoDisabled == true ? " Note: DWM MPO is also disabled (OverlayTestMode=5)." : "";
+                res.Conclusion = string.Format("OBS encoder workload is efficient ({0} · {1}); {2:0.0} W reflects active capture + {3} display(s).{4} Sustained 3D thermals & pacing remain unmeasured.",
+                    cap.ObsConfig.Encoder, cap.ObsConfig.Preset, avgPower, cap.Displays.Count, extra);
+                res.NextActionLabel = cap.Os.MpoDisabled == true ? "Review optional MPO restoration" : "Capture 3D workload";
+                res.TerminationReason = "OBS and background GPU causes attributed; sustained 3D load not yet measured.";
             }
             else if (res.AttributedCauses.Count > 0)
             {
@@ -214,66 +241,88 @@ namespace Eve.Core
             return res;
         }
 
-        // Cooling efficiency investigation: refuses to diagnose a cooling problem from light desktop temps!
-        static InvestigationResult InvestigateCoolingEfficiency(SystemIntelligenceModel model, Stopwatch sw)
+        // Cooling efficiency investigation: polls multi-sample telemetry and never confuses elevated temp with thermal throttling!
+        static InvestigationResult InvestigateCoolingEfficiency(SystemIntelligenceModel model, ISystemProbe probe, Stopwatch sw)
         {
             var res = new InvestigationResult
             {
                 InvestigationId = "inv.cooling_efficiency",
-                Title = "Cooling efficiency assessment",
-                SamplesCollected = 1,
+                Title = "Cooling efficiency & sustained thermal measurement",
                 UpdatedStages = new List<int> { 3, 8 }
             };
 
-            var gpu = model.Capabilities != null ? model.Capabilities.PrimaryGpu : null;
+            bool isLive = probe != null && string.Equals(probe.ProviderKind, "Live", StringComparison.OrdinalIgnoreCase);
+            var samples = new List<GpuInfo>();
+            int count = isLive ? 5 : 1;
+            for (int i = 0; i < count; i++)
+            {
+                var snap = (i == 0 && model.Capabilities != null) ? model.Capabilities : (probe != null ? probe.Discover() : model.Capabilities);
+                if (snap != null && snap.PrimaryGpu != null)
+                {
+                    samples.Add(snap.PrimaryGpu);
+                    if (i == count - 1) model.Capabilities = snap;
+                }
+                if (isLive && i < count - 1) System.Threading.Thread.Sleep(550);
+            }
+
+            res.SamplesCollected = samples.Count;
+            var gpu = samples.LastOrDefault();
             if (gpu == null || !gpu.TempC.HasValue)
             {
                 res.Completed = true;
                 res.OutcomeKind = InvestigationOutcomeKind.FurtherMeasurementRequired;
                 res.DurationMs = sw.ElapsedMilliseconds;
-                res.Conclusion = "Graphics temperature sensor is unavailable on this hardware/provider.";
+                res.Conclusion = "Graphics temperature telemetry is unavailable on this hardware/provider.";
                 res.TerminationReason = "Sensor unsupported; cannot assess cooling without telemetry.";
                 model.Investigations.RemoveAll(x => x.InvestigationId == res.InvestigationId);
                 model.Investigations.Add(res);
                 return res;
             }
 
-            bool underLoad = (gpu.UtilPct.HasValue && gpu.UtilPct.Value >= 70) ||
-                             (gpu.PowerDrawW.HasValue && gpu.PowerLimitW.HasValue && gpu.PowerLimitW.Value > 0 && (gpu.PowerDrawW.Value / gpu.PowerLimitW.Value) >= 0.70);
+            double minT = samples.Where(s => s.TempC.HasValue).Select(s => s.TempC.Value).Min();
+            double maxT = samples.Where(s => s.TempC.HasValue).Select(s => s.TempC.Value).Max();
+            double avgUtil = samples.Where(s => s.UtilPct.HasValue).Select(s => (double)s.UtilPct.Value).DefaultIfEmpty(0).Average();
+            bool anyThrottled = samples.Any(s => s.IsThermallyThrottled == true);
+            bool underLoad = samples.Any(s => (s.UtilPct.HasValue && s.UtilPct.Value >= 70) ||
+                             (s.PowerDrawW.HasValue && s.PowerLimitW.HasValue && s.PowerLimitW.Value > 0 && (s.PowerDrawW.Value / s.PowerLimitW.Value) >= 0.70));
 
-            if (gpu.IsThermallyThrottled == true)
+            res.SupportingEvidence.Add(string.Format("Sampled {0} point(s): {1:0.0}–{2:0.0} C at {3:0}% avg GPU load", samples.Count, minT, maxT, avgUtil));
+            if (gpu.ClockMHz.HasValue) res.SupportingEvidence.Add("Core clock: " + gpu.ClockMHz.Value + " MHz");
+            if (gpu.FanPct.HasValue) res.SupportingEvidence.Add("Fan speed: " + gpu.FanPct.Value + "%");
+
+            if (anyThrottled)
             {
                 res.OutcomeKind = InvestigationOutcomeKind.NoSafeImprovementAvailable;
-                res.SupportingEvidence.Add(string.Format("Hardware thermal throttling flag active at {0:0.0} C", gpu.TempC.Value));
-                res.AttributedCauses.Add("Physical thermal throttling confirmed by GPU telemetry");
-                res.Conclusion = "Confirmed physical cooling limitation (thermal throttling active). Improve airflow, clean dust, or service thermal interface material.";
+                res.AttributedCauses.Add("Hardware thermal throttling active at " + maxT.ToString("0.0") + " C");
+                res.Conclusion = "Confirmed physical thermal throttling in GPU telemetry. Clean dust filters, check fan curves, or service thermal paste.";
                 res.TerminationReason = "Hardware thermal throttling directly confirmed.";
             }
             else if (!underLoad)
             {
                 res.OutcomeKind = InvestigationOutcomeKind.FurtherMeasurementRequired;
-                res.ContradictoryEvidence.Add(string.Format("Current reading ({0:0.0} C at {1}% utilization) is not a sustained gaming/compute load.", gpu.TempC.Value, gpu.UtilPct.HasValue ? gpu.UtilPct.Value.ToString() : "?"));
-                res.Conclusion = "Cannot evaluate cooling efficiency from light desktop load. Run a PresentMon workload capture during a game to measure sustained thermal headroom.";
-                res.NextActionLabel = "Capture sustained workload";
-                res.TerminationReason = "Insufficient sustained load to draw a cooling conclusion.";
+                res.ContradictoryEvidence.Add(string.Format("GPU load stayed light ({0:0}% avg, {1:0.0} C max) during sampling.", avgUtil, maxT));
+                res.Conclusion = "No thermal throttling observed, but load remained too light to stress cooling. Run a demanding 3D game and click 'Measure cooling' again to test sustained thermal headroom.";
+                res.NextActionLabel = "Measure under 3D load";
+                res.TerminationReason = "Insufficient sustained load to confirm thermal headroom.";
             }
-            else if (gpu.TempC.Value >= 83.0)
+            else if (maxT >= 84.0 && gpu.IsThermallyThrottled != false)
             {
                 res.OutcomeKind = InvestigationOutcomeKind.NoSafeImprovementAvailable;
-                res.SupportingEvidence.Add(string.Format("Sustained load temperature reached {0:0.0} C at {1}% utilization", gpu.TempC.Value, gpu.UtilPct.Value));
-                res.AttributedCauses.Add("High sustained load temperature reduces boost headroom");
-                res.Conclusion = "Sustained load temperature is elevated; inspect case airflow, fan curves, and thermal paste condition.";
+                res.AttributedCauses.Add("High sustained temperature (" + maxT.ToString("0.0") + " C) near thermal limit");
+                res.Conclusion = "Sustained load reached " + maxT.ToString("0.0") + " C with unverified throttle margin; inspect case airflow and fan curves.";
                 res.TerminationReason = "Elevated sustained load temperature observed.";
             }
             else
             {
+                // Elevated temperature (e.g. 76-82C) WITH IsThermallyThrottled == false is healthy boost, NOT throttling!
                 res.OutcomeKind = InvestigationOutcomeKind.ReasonableBehaviorConfirmed;
-                res.SupportingEvidence.Add(string.Format("Sustained load temperature is {0:0.0} C with no thermal throttling", gpu.TempC.Value));
-                res.Conclusion = "Cooling efficiency is healthy under sustained load.";
-                res.TerminationReason = "Verified healthy thermal headroom under load.";
+                res.ContradictoryEvidence.Add("Zero hardware thermal throttle flags triggered during sustained load.");
+                res.Conclusion = string.Format("Cooling headroom is healthy under sustained load ({0:0.0} C max at {1:0}% load, zero thermal throttling).", maxT, avgUtil);
+                res.TerminationReason = "Verified healthy cooling under load without thermal throttling.";
             }
 
             model.AddFact("inv.cooling.completed", "Thermal", "true", "Investigation");
+            model.AddFact("inv.cooling.outcome", "Thermal", res.OutcomeKind.ToString(), "Investigation");
             model.AddFact("inv.cooling.conclusion", "Thermal", res.Conclusion, "Investigation");
             res.Completed = true;
             res.DurationMs = sw.ElapsedMilliseconds;
@@ -411,6 +460,101 @@ namespace Eve.Core
             }
 
             model.AddFact("inv.memory.completed", "Memory", "true", "Investigation");
+            if (cap.TotalCommitLimitGB > 0)
+            {
+                double commitUsed = Math.Max(0, cap.TotalCommitLimitGB - cap.AvailableCommitGB);
+                double commitPct = (commitUsed / cap.TotalCommitLimitGB) * 100.0;
+                res.SupportingEvidence.Add(string.Format("Virtual commit charge: {0:0.1} / {1:0.1} GB ({2:0}%)", commitUsed, cap.TotalCommitLimitGB, commitPct));
+                if (commitPct >= 85.0)
+                    res.AttributedCauses.Add(string.Format("High commit charge ({0:0}%) near pagefile limit — risk of allocation stutters", commitPct));
+            }
+            res.Completed = true;
+            res.DurationMs = sw.ElapsedMilliseconds;
+            model.Investigations.RemoveAll(x => x.InvestigationId == res.InvestigationId);
+            model.Investigations.Add(res);
+            return res;
+        }
+
+        // STAGE 4: Storage Type, TRIM Policy vs Device Capability, Health & Headroom Investigation
+        static InvestigationResult InvestigateStorageAndTrim(SystemIntelligenceModel model, Stopwatch sw)
+        {
+            var cap = model.Capabilities;
+            var res = new InvestigationResult
+            {
+                InvestigationId = "inv.storage_and_trim",
+                Title = "Storage health, TRIM & headroom investigation",
+                SamplesCollected = cap.Drives.Count,
+                UpdatedStages = new List<int> { 4, 8 }
+            };
+
+            foreach (var d in cap.Drives)
+            {
+                string trimDev = d.TrimSupported.HasValue ? (d.TrimSupported.Value ? "Device TRIM supported" : "Device TRIM unsupported") : "Device TRIM unknown";
+                res.SupportingEvidence.Add(string.Format("{0}: {1} ({2}, {3:0}/{4:0} GB free) · Health: {5} · {6}",
+                    d.DriveLetter, d.MediaType, d.BusType, d.FreeGB, d.SizeGB, d.HealthStatus, trimDev));
+                if (string.Equals(d.HealthStatus, "Warning", StringComparison.OrdinalIgnoreCase) || string.Equals(d.HealthStatus, "Unhealthy", StringComparison.OrdinalIgnoreCase))
+                    res.AttributedCauses.Add("Drive " + d.DriveLetter + " reported degraded health (" + d.HealthStatus + ")");
+            }
+
+            bool hasSsd = cap.Drives.Any(d => d.MediaType.IndexOf("SSD", StringComparison.OrdinalIgnoreCase) >= 0);
+            if (hasSsd && cap.Os.TrimDisabled == true)
+            {
+                res.OutcomeKind = InvestigationOutcomeKind.UserAuthorizationRequired;
+                res.RecommendedRuleId = "storage.trim_enabler";
+                res.Conclusion = "SSD storage is present while NTFS TRIM (NtfsDisableDeleteNotify) is disabled. Re-enabling TRIM preserves SSD write speeds.";
+            }
+            else if (cap.Drives.Any(d => d.HealthStatus == "Warning" || d.HealthStatus == "Unhealthy"))
+            {
+                res.OutcomeKind = InvestigationOutcomeKind.NoSafeImprovementAvailable;
+                res.Conclusion = "Drive health warning reported by Windows storage telemetry — back up data and inspect SMART diagnostics.";
+            }
+            else if (cap.Drives.All(d => d.HealthStatus == "Unknown"))
+            {
+                res.OutcomeKind = InvestigationOutcomeKind.FurtherMeasurementRequired;
+                res.Conclusion = "Windows storage health telemetry returned Unknown on this configuration; EVE will not assume Healthy without verification.";
+            }
+            else
+            {
+                res.OutcomeKind = InvestigationOutcomeKind.ReasonableBehaviorConfirmed;
+                res.Conclusion = "Storage topology, NTFS TRIM policy, and reported drive health look healthy.";
+            }
+
+            model.AddFact("inv.storage.completed", "Storage", "true", "Investigation");
+            res.Completed = true;
+            res.DurationMs = sw.ElapsedMilliseconds;
+            model.Investigations.RemoveAll(x => x.InvestigationId == res.InvestigationId);
+            model.Investigations.Add(res);
+            return res;
+        }
+
+        // STAGE 2: CPU Architecture, Scheduling & Competing Causes Investigation
+        static InvestigationResult InvestigateProcessorAndScheduling(SystemIntelligenceModel model, Stopwatch sw)
+        {
+            var cap = model.Capabilities;
+            var res = new InvestigationResult
+            {
+                InvestigationId = "inv.processor_and_scheduling",
+                Title = "CPU topology, power policy & pacing investigation",
+                SamplesCollected = 1,
+                UpdatedStages = new List<int> { 2, 8 }
+            };
+
+            res.SupportingEvidence.Add(string.Format("{0} ({1}C/{2}T, Hybrid={3}, Form={4}, Plan={5})",
+                cap.Cpu.Name, cap.Cpu.PhysicalCores, cap.Cpu.LogicalThreads, cap.Cpu.IsHybrid, cap.FormFactor, cap.Os.ActivePowerPlanName));
+            string competing = Win11TimerAndThrottlingRule.DiagnoseCompetingCauses(model);
+            if (!string.IsNullOrEmpty(competing))
+            {
+                res.OutcomeKind = InvestigationOutcomeKind.NoSafeImprovementAvailable;
+                res.ContradictoryEvidence.Add("Observed variance overlaps competing bottleneck: " + competing);
+                res.Conclusion = "Resolve " + competing + " before testing Windows kernel timer or scheduling changes.";
+            }
+            else
+            {
+                res.OutcomeKind = InvestigationOutcomeKind.ReasonableBehaviorConfirmed;
+                res.Conclusion = "CPU scheduling and power policy align with your hardware topology.";
+            }
+
+            model.AddFact("inv.cpu.completed", "Processor", "true", "Investigation");
             res.Completed = true;
             res.DurationMs = sw.ElapsedMilliseconds;
             model.Investigations.RemoveAll(x => x.InvestigationId == res.InvestigationId);

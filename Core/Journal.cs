@@ -286,6 +286,9 @@ namespace Eve.Core
                 case "gfx.windowed_game_optimizations":
                     if (e.Hive == "HKCU" && Eq(e.SubKey, @"Software\Microsoft\DirectX\UserGpuPreferences") && Eq(e.ValueName, "DirectXUserGlobalSettings")) return true;
                     break;
+                case "gfx.hybrid_gpu_routing":
+                    if (e.Hive == "HKCU" && Eq(e.SubKey, @"Software\Microsoft\DirectX\UserGpuPreferences") && SafePathVal.IsMatch(e.ValueName)) return true;
+                    break;
                 case "gfx.fullscreen_optimizations":
                     if (e.Hive == "HKCU" && Eq(e.SubKey, @"System\GameConfigStore") &&
                         (Eq(e.ValueName, "GameDVR_FSEBehaviorMode") || Eq(e.ValueName, "GameDVR_HonorUserFSEBehaviorMode") || Eq(e.ValueName, "GameDVR_DXGIHonorFSEWindowsCompatible")))
@@ -304,6 +307,9 @@ namespace Eve.Core
                     break;
                 case "os.sysmain_ssd":
                     if (e.Hive == "HKLM" && Eq(e.SubKey, @"SYSTEM\CurrentControlSet\Services\SysMain") && Eq(e.ValueName, "Start")) return true;
+                    break;
+                case "debloat.background_diagtrack":
+                    if (e.Hive == "HKLM" && Eq(e.SubKey, @"SYSTEM\CurrentControlSet\Services\DiagTrack") && Eq(e.ValueName, "Start")) return true;
                     break;
             }
             error = "Unauthorized registry target in recovery journal (" + e.RuleId + " -> " + e.Hive + "\\" + e.SubKey + "\\" + e.ValueName + ").";

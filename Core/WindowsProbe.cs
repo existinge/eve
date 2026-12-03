@@ -60,6 +60,39 @@ namespace Eve.Core
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct STORAGE_PROPERTY_QUERY { public int PropertyId; public int QueryType; public int AdditionalParameters; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct DEVICE_TRIM_DESCRIPTOR { public int Version; public int Size; public byte TrimEnabled; }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        static extern IntPtr CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(IntPtr hDevice, uint dwIoControlCode, ref STORAGE_PROPERTY_QUERY lpInBuffer, int nInBufferSize, out DEVICE_TRIM_DESCRIPTOR lpOutBuffer, int nOutBufferSize, out int lpBytesReturned, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr hObject);
+
+        static bool? QueryDiskTrimSupported(int diskNumber)
+        {
+            if (diskNumber < 0) return null;
+            IntPtr h = CreateFile(@"\\.\PhysicalDrive" + diskNumber, 0, 3 /* FILE_SHARE_READ | FILE_SHARE_WRITE */, IntPtr.Zero, 3 /* OPEN_EXISTING */, 0, IntPtr.Zero);
+            if (h == IntPtr.Zero || h.ToInt64() == -1) return null;
+            try
+            {
+                var q = new STORAGE_PROPERTY_QUERY { PropertyId = 8 /* StorageDeviceTrimProperty */, QueryType = 0 };
+                DEVICE_TRIM_DESCRIPTOR desc;
+                int bytes;
+                if (DeviceIoControl(h, 0x002D1400 /* IOCTL_STORAGE_QUERY_PROPERTY */, ref q, Marshal.SizeOf(typeof(STORAGE_PROPERTY_QUERY)), out desc, Marshal.SizeOf(typeof(DEVICE_TRIM_DESCRIPTOR)), out bytes, IntPtr.Zero))
+                    return desc.TrimEnabled != 0;
+            }
+            catch { }
+            finally { CloseHandle(h); }
+            return null;
+        }
+
         static object ReadReg(RegistryHive hive, string subKey, string name)
         {
             try
@@ -163,7 +196,7 @@ namespace Eve.Core
             }
             catch { cap.FormFactor = FormFactor.Unknown; }
 
-            // Memory
+            // Memory (physical RAM + Windows commit headroom)
             try
             {
                 var ms = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX)) };
@@ -171,6 +204,8 @@ namespace Eve.Core
                 {
                     cap.TotalRamGB = Math.Round(ms.ullTotalPhys / 1073741824.0, 1);
                     cap.AvailableRamGB = Math.Round(ms.ullAvailPhys / 1073741824.0, 1);
+                    cap.TotalCommitLimitGB = Math.Round(ms.ullTotalPageFile / 1073741824.0, 1);
+                    cap.AvailableCommitGB = Math.Round(ms.ullAvailPageFile / 1073741824.0, 1);
                 }
             }
             catch { }
@@ -281,18 +316,59 @@ namespace Eve.Core
             }
             catch { }
 
-            // Storage
+            // Storage (never hardcodes SSD or Healthy — queries Windows Storage WMI + IOCTL TRIM capability, falling back to Unknown)
             try
             {
+                var letterToDisk = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                var diskInfo = new Dictionary<int, Tuple<string, string, string, string>>();
+                try
+                {
+                    using (var sPart = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage", "SELECT DriveLetter, DiskNumber FROM MSFT_Partition"))
+                    foreach (ManagementObject p in sPart.Get())
+                    {
+                        var dlObj = p["DriveLetter"];
+                        var dnObj = p["DiskNumber"];
+                        if (dlObj != null && dnObj != null)
+                        {
+                            string dl = dlObj.ToString().Trim('\0', ' ');
+                            int dn = Convert.ToInt32(dnObj);
+                            if (!string.IsNullOrEmpty(dl) && dl != "\0") letterToDisk[dl] = dn;
+                        }
+                    }
+                    using (var sDisk = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage", "SELECT DeviceId, FriendlyName, MediaType, BusType, HealthStatus FROM MSFT_PhysicalDisk"))
+                    foreach (ManagementObject d in sDisk.Get())
+                    {
+                        int idNum;
+                        if (!int.TryParse((d["DeviceId"] ?? "").ToString(), out idNum)) continue;
+                        string model = (d["FriendlyName"] ?? "").ToString().Trim();
+                        int mt = d["MediaType"] != null ? Convert.ToInt32(d["MediaType"]) : 0;
+                        int bt = d["BusType"] != null ? Convert.ToInt32(d["BusType"]) : 0;
+                        int hs = d["HealthStatus"] != null ? Convert.ToInt32(d["HealthStatus"]) : 5;
+                        string media = mt == 4 ? "SSD" : (mt == 3 ? "HDD" : (mt == 5 ? "SCM" : "Unknown"));
+                        string bus = bt == 17 ? "NVMe" : (bt == 11 ? "SATA" : (bt == 7 ? "USB" : (bt == 10 ? "SAS" : "Unknown")));
+                        string health = hs == 0 ? "Healthy" : (hs == 1 ? "Warning" : (hs == 2 ? "Unhealthy" : "Unknown"));
+                        diskInfo[idNum] = Tuple.Create(model, media, bus, health);
+                    }
+                }
+                catch { }
+
                 foreach (var di in DriveInfo.GetDrives().Where(d => d.IsReady && d.DriveType == DriveType.Fixed))
                 {
+                    string dl = di.Name.Substring(0, 1);
+                    int dn = -1;
+                    Tuple<string, string, string, string> meta = null;
+                    if (letterToDisk.TryGetValue(dl, out dn)) diskInfo.TryGetValue(dn, out meta);
                     cap.Drives.Add(new StorageInfo
                     {
-                        DriveLetter = di.Name.Substring(0, 1),
+                        DriveLetter = dl,
+                        DiskNumber = dn,
+                        Model = meta != null ? meta.Item1 : "",
+                        MediaType = meta != null ? meta.Item2 : "Unknown",
+                        BusType = meta != null ? meta.Item3 : "Unknown",
+                        HealthStatus = meta != null ? meta.Item4 : "Unknown",
+                        TrimSupported = dn >= 0 ? QueryDiskTrimSupported(dn) : null,
                         SizeGB = Math.Round(di.TotalSize / 1073741824.0, 1),
-                        FreeGB = Math.Round(di.AvailableFreeSpace / 1073741824.0, 1),
-                        MediaType = "Fixed",
-                        HealthStatus = "Healthy"
+                        FreeGB = Math.Round(di.AvailableFreeSpace / 1073741824.0, 1)
                     });
                 }
             }
@@ -357,6 +433,20 @@ namespace Eve.Core
             cap.Os.FseGloballyDisabled = ((fseMode is int && (int)fseMode == 2) ||
                                           (fseHonor is int && (int)fseHonor == 1) ||
                                           (dxgiHonor is int && (int)dxgiHonor == 1));
+
+            // Check per-executable AppCompatFlags\Layers for intentional per-app DXGI FSO compatibility overrides
+            try
+            {
+                using (var ak = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64).OpenSubKey(@"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"))
+                    if (ak != null)
+                        foreach (var vn in ak.GetValueNames())
+                        {
+                            string v = ak.GetValue(vn) as string;
+                            if (!string.IsNullOrEmpty(v) && v.IndexOf("DISABLEDXMAXIMIZEDWINDOWEDMODE", StringComparison.OrdinalIgnoreCase) >= 0)
+                                cap.FseCompatOverrides.Add(Path.GetFileName(vn));
+                        }
+            }
+            catch { }
 
             var pt = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff");
             cap.Os.PowerThrottlingOff = pt is int ? ((int)pt == 1) : (bool?)null;

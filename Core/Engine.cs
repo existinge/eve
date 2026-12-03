@@ -331,6 +331,8 @@ namespace Eve.Core
 
             // Stage 1: Discovery
             if (onStageUpdate != null) onStageUpdate(s1);
+            string eveMem = "";
+            try { eveMem = " · EVE memory: " + Math.Round(Process.GetCurrentProcess().WorkingSet64 / 1048576.0, 1).ToString("0.0") + " MB"; } catch { }
             s1.Checks.Add(new StageCheckRecord
             {
                 CheckId = "disc.inventory",
@@ -338,7 +340,7 @@ namespace Eve.Core
                 Outcome = CheckOutcome.Passed,
                 MetricBadge = _probe.ProviderKind,
                 Summary = model.Capabilities.Cpu.Name + " · " + (model.Capabilities.PrimaryGpu != null ? model.Capabilities.PrimaryGpu.Name : "No GPU"),
-                TechnicalEvidence = "Form factor: " + model.Capabilities.FormFactor + " · " + model.Facts.Count + " facts · " + model.Capabilities.Sensors.Count + " sensors"
+                TechnicalEvidence = "Form factor: " + model.Capabilities.FormFactor + " · " + model.Facts.Count + " facts · " + model.Capabilities.Sensors.Count + " sensors" + eveMem
             });
             foreach (var u in model.Unknowns) s1.Unknowns.Add(u);
             s1.Activities.Add("Provider: " + _probe.ProviderKind + " · Mode: " + mode);
@@ -386,21 +388,26 @@ namespace Eve.Core
                     bool excl = IsRuleActivelyIgnored(r.Meta.Id, model.Capabilities);
                     var ev = r.Evaluate(model, excl);
                     ev.Drift = ClassifyDrift(r, ev, model.Capabilities);
-                    // Derive CheckOutcome if rule didn't set a specialized one
-                    if (ev.CheckOutcome == CheckOutcome.Passed)
+                    // Derive actionable CheckOutcome when rule returned default Passed despite !AlreadyOptimal
+                    if (ev.CheckOutcome == CheckOutcome.Passed && ev.IsApplicable && !ev.AlreadyOptimal && !ev.ExcludedByUser)
                     {
-                        if (!ev.IsApplicable)
-                            ev.CheckOutcome = CheckOutcome.Unsupported;
-                        else if (!ev.AlreadyOptimal && !ev.ExcludedByUser)
-                            ev.CheckOutcome = (ev.Meta.Class == InterventionClass.Automatic || ev.Meta.Class == InterventionClass.Optional)
-                                ? CheckOutcome.FixAvailable
-                                : CheckOutcome.Investigate;
+                        ev.CheckOutcome = (ev.Meta.Class == InterventionClass.Automatic || ev.Meta.Class == InterventionClass.Optional)
+                            ? CheckOutcome.FixAvailable
+                            : CheckOutcome.Investigate;
                     }
 
                     evals.Add(ev);
                     stageEvals.Add(ev);
 
                     bool isCritical = IsCriticalSafetyFinding(r.Meta.Id, model.Capabilities);
+                    string measId = "", measLbl = "";
+                    bool canMeas = false;
+                    if (!ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.MeasurementNeeded)
+                    {
+                        if (r.Meta.Id == "gfx.cooling_efficiency") { canMeas = true; measId = "measure.cooling"; measLbl = "Measure load"; }
+                        else if (r.Meta.Id == "cpu.timer_and_throttling") { canMeas = true; measId = "measure.frame_pacing"; measLbl = "Measure game"; }
+                        else if (r.Meta.Id == "storage.headroom") { canMeas = true; measId = "inv.storage_and_trim"; measLbl = "Inspect storage"; }
+                    }
                     var chk = new StageCheckRecord
                     {
                         CheckId = r.Meta.Id,
@@ -415,6 +422,9 @@ namespace Eve.Core
                         DecisionReason = ev.ApplicabilityReason + (ev.SuppressedByReconciliation ? (" · " + ev.SuppressionReason) : ""),
                         ActionId = !string.IsNullOrEmpty(r.Meta.InvestigationId) ? r.Meta.InvestigationId : r.Meta.Id,
                         ActionLabel = ev.CheckOutcome == CheckOutcome.Investigate ? "Investigate" : (ev.CheckOutcome == CheckOutcome.FixAvailable ? "Fix" : ""),
+                        MeasureActionId = measId,
+                        MeasureActionLabel = measLbl,
+                        CanMeasure = canMeas,
                         IsInvestigation = !ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.Investigate && !string.IsNullOrEmpty(r.Meta.InvestigationId),
                         IsFix = !ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.FixAvailable,
                         IsAutoSelected = !ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.FixAvailable && ev.Meta.Class == InterventionClass.Automatic,
@@ -439,6 +449,28 @@ namespace Eve.Core
                         MetricBadge = "Not yet implemented",
                         Summary = "Automated packet jitter and DPC/ISR latency measurement are not yet implemented.",
                         TechnicalEvidence = "EVE does not claim network latency health without active measurement."
+                    });
+                }
+
+                // Actionable Stage 7 PresentMon frame-pacing measurement check when no valid baseline exists
+                if (stage.StageNumber == 7 && model.WorkloadSessions.Count == 0 && !stage.Checks.Any(c => c.CheckId == "app.presentmon_workload"))
+                {
+                    string cand = PresentMonWorkloadMonitor.FindCandidateGameProcess(model.Capabilities);
+                    bool pmAvail = (WorkloadMonitor ?? new PresentMonWorkloadMonitor()).IsAvailable;
+                    stage.Checks.Add(new StageCheckRecord
+                    {
+                        CheckId = "app.presentmon_workload",
+                        Title = "Frame-pacing baseline (PresentMon)",
+                        Outcome = CheckOutcome.MeasurementNeeded,
+                        CanMeasure = true,
+                        MeasureActionId = "measure.frame_pacing",
+                        MeasureActionLabel = "Measure game",
+                        ActionId = "measure.frame_pacing",
+                        MetricBadge = cand != null ? ("Detected: " + cand) : (pmAvail ? "Ready when game runs" : "PresentMon not found"),
+                        Summary = cand != null
+                            ? ("Capture a 10-second frame-time baseline for " + cand + " before changing presentation settings.")
+                            : "Launch a game and capture a short PresentMon baseline so EVE can measure real frame-pacing changes.",
+                        TechnicalEvidence = "Uses PresentMon CSV telemetry (Avg FPS, 1%/0.1% lows, >33 ms stalls, GPU Busy %)."
                     });
                 }
 
@@ -632,13 +664,65 @@ namespace Eve.Core
             else if (gaps > 0)
             {
                 stage.Status = StageStatus.PartiallyChecked;
-                stage.Summary = string.Format("Partial ({0}/{1})", stage.Coverage.ImplementedCount, stage.Coverage.ContractTotal);
+                stage.Summary = stage.Coverage.UnimplementedCount > 0 ? "Partial coverage" : "Partial check";
             }
             else
             {
                 stage.Status = StageStatus.Healthy;
                 stage.Summary = "Healthy";
             }
+        }
+
+        public static string HumanizeVerification(VerificationOutcome o)
+        {
+            switch (o)
+            {
+                case VerificationOutcome.ConfigVerifiedPerformanceUnmeasured:
+                    return "Settings verified · performance not yet measured";
+                case VerificationOutcome.ImprovementVerified:
+                    return "Settings & performance improvement verified";
+                case VerificationOutcome.RestartRequired:
+                    return "Restart Windows to finish verification";
+                case VerificationOutcome.PartiallyVerified:
+                    return "Partially verified — review details";
+                case VerificationOutcome.ConfigurationFailed:
+                    return "Verification check failed";
+                case VerificationOutcome.RegressionDetected:
+                    return "Performance regression detected";
+                case VerificationOutcome.NoMeaningfulDifference:
+                    return "Settings verified · no meaningful FPS change";
+                default:
+                    return "No active changes";
+            }
+        }
+
+        public string ExecuteMeasurementAction(string measureActionId)
+        {
+            if (LastModel == null) ScanAndPlan(null, OperationMode.ComprehensiveTriage);
+            if (string.Equals(measureActionId, "measure.cooling", StringComparison.OrdinalIgnoreCase))
+            {
+                var r = RunInvestigation("inv.cooling_efficiency");
+                return r != null ? r.Conclusion : "Cooling measurement completed.";
+            }
+            if (string.Equals(measureActionId, "measure.frame_pacing", StringComparison.OrdinalIgnoreCase))
+            {
+                string candidate = PresentMonWorkloadMonitor.FindCandidateGameProcess(LastModel != null ? LastModel.Capabilities : _probe.Discover());
+                if (string.IsNullOrEmpty(candidate))
+                    return "No active 3D game detected. Launch a game and click 'Measure game' again.";
+                WorkloadComparison cmp;
+                string err;
+                var wk = CaptureWorkload(candidate, 10, "Default", out cmp, out err);
+                if (wk == null) return "Frame-pacing measurement unavailable: " + err;
+                return cmp != null
+                    ? cmp.Summary
+                    : string.Format("Measured {0}: {1:0.0} Avg FPS · {2:0.0} FPS 1% Low ({3} frames).", wk.ProcessName, wk.AvgFps, wk.Low1PctFps, wk.SampleCount);
+            }
+            if (!string.IsNullOrEmpty(measureActionId) && measureActionId.StartsWith("inv.", StringComparison.OrdinalIgnoreCase))
+            {
+                var r = RunInvestigation(measureActionId);
+                return r != null ? r.Conclusion : "Inspection completed.";
+            }
+            return "Unknown measurement action.";
         }
 
         DriftKind ClassifyDrift(IOptimizationRule rule, RuleEvaluation ev, SystemCapabilities cap)

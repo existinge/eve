@@ -153,9 +153,18 @@ namespace Eve.Cli
                 {
                     var rep = engine.VerifyDetailed();
                     if (jsonOut) { Console.WriteLine(js.Serialize(rep)); return 0; }
-                    Console.WriteLine("Verification: " + rep.Overall + " — " + rep.Summary);
+                    Console.WriteLine("Verification: " + TrueTunerEngine.HumanizeVerification(rep.Overall) + " — " + rep.Summary);
                     foreach (var op in rep.Operations)
                         Console.WriteLine("  [" + op.Verdict + "] " + op.RuleId + ": " + op.Detail);
+                    return 0;
+                }
+                case "measure":
+                {
+                    string actionId = args.Length > 1 ? args[1] : "measure.cooling";
+                    if (actionId == "cooling") actionId = "measure.cooling";
+                    else if (actionId == "pacing" || actionId == "frame_pacing") actionId = "measure.frame_pacing";
+                    string msg = engine.ExecuteMeasurementAction(actionId);
+                    Console.WriteLine(msg);
                     return 0;
                 }
                 case "rollback":

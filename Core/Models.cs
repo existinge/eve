@@ -166,6 +166,8 @@ namespace Eve.Core
         public string ThrottleReasonHex = "";
         public bool? IsThermallyThrottled = null;
         public bool? MsiCustomAffinity = null;
+        public int? VramTotalMB = null;
+        public int? VramUsedMB = null;
         public List<GpuProcessActivity> ActiveGpuProcesses = new List<GpuProcessActivity>();
     }
 
@@ -176,15 +178,20 @@ namespace Eve.Core
         public int Height = 0;
         public int RefreshHz = 0;
         public bool IsPrimary = false;
+        public bool? VrrSupported = null;
     }
 
     public class StorageInfo
     {
         public string DriveLetter = "";
+        public int DiskNumber = -1;
+        public string Model = "";
         public string MediaType = "Unknown";
+        public string BusType = "Unknown";
         public double SizeGB = 0;
         public double FreeGB = 0;
         public string HealthStatus = "Unknown";
+        public bool? TrimSupported = null;
     }
 
     public class NetworkInfo
@@ -262,6 +269,8 @@ namespace Eve.Core
         public List<GpuInfo> Gpus = new List<GpuInfo>();
         public double TotalRamGB = 0;
         public double AvailableRamGB = 0;
+        public double TotalCommitLimitGB = 0;
+        public double AvailableCommitGB = 0;
         public int RamSpeedMHz = 0;
         public List<DisplayDeviceInfo> Displays = new List<DisplayDeviceInfo>();
         public List<StorageInfo> Drives = new List<StorageInfo>();
@@ -269,6 +278,7 @@ namespace Eve.Core
         public AudioInfo Audio = new AudioInfo();
         public OsInfo Os = new OsInfo();
         public List<string> RunningProcesses = new List<string>();
+        public List<string> FseCompatOverrides = new List<string>();
         public List<ProcessMemoryGroup> TopMemoryProcesses = new List<ProcessMemoryGroup>();
         public List<StartupEntryInfo> StartupEntries = new List<StartupEntryInfo>();
         public ObsConfigInfo ObsConfig = new ObsConfigInfo();
@@ -333,6 +343,9 @@ namespace Eve.Core
         public string TechnicalEvidence = "";
         public string ActionId = "";        // InvestigationId or RuleId
         public string ActionLabel = "";     // "Investigate", "Fix", etc.
+        public string MeasureActionId = ""; // Executable measurement action ID when MeasurementNeeded
+        public string MeasureActionLabel = "";
+        public bool CanMeasure;
         public bool IsInvestigation;
         public bool IsFix;
         public bool IsAutoSelected;
