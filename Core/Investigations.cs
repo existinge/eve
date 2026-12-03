@@ -247,12 +247,18 @@ namespace Eve.Core
             }
             else if (obsAlreadyEfficient)
             {
+                bool userMarkedExpected = model.HasFact("user.expected.gfx.unnecessary_activity");
                 res.OutcomeKind = cap.Os.MpoDisabled == true ? InvestigationOutcomeKind.UserAuthorizationRequired : InvestigationOutcomeKind.ReasonableBehaviorConfirmed;
                 string extra = cap.Os.MpoDisabled == true ? " Note: DWM MPO is also disabled (OverlayTestMode=5)." : "";
-                res.Conclusion = string.Format("OBS encoder workload is efficient ({0} · {1}); {2:0.0} W reflects active capture + {3} display(s).{4} Sustained 3D thermals & pacing remain unmeasured.",
-                    cap.ObsConfig.Encoder, cap.ObsConfig.Preset, avgPower, cap.Displays.Count, extra);
+                res.Conclusion = userMarkedExpected
+                    ? string.Format("Background recording is marked as expected ({0} · {1}, {2:0.0} W across {3} display(s)); no excessive overhead or duplicate capture detected.{4}",
+                        cap.ObsConfig.Encoder, cap.ObsConfig.Preset, avgPower, cap.Displays.Count, extra)
+                    : string.Format("OBS encoder workload is efficient ({0} · {1}); {2:0.0} W reflects active capture + {3} display(s).{4} Sustained 3D thermals & pacing remain unmeasured.",
+                        cap.ObsConfig.Encoder, cap.ObsConfig.Preset, avgPower, cap.Displays.Count, extra);
                 res.NextActionLabel = cap.Os.MpoDisabled == true ? "Review optional MPO restoration" : "Capture 3D workload";
-                res.TerminationReason = "OBS and background GPU causes attributed; sustained 3D load not yet measured.";
+                res.TerminationReason = userMarkedExpected
+                    ? "Acknowledged expected recording workload verified within normal bounds."
+                    : "OBS and background GPU causes attributed; sustained 3D load not yet measured.";
             }
             else if (res.AttributedCauses.Count > 0)
             {

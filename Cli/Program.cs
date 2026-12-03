@@ -228,6 +228,14 @@ namespace Eve.Cli
                     if (upd.UpdateAvailable) Console.WriteLine("  Release: " + upd.ReleaseUrl);
                     return 0;
                 }
+                case "benchmark":
+                {
+                    int runs = 5;
+                    if (args.Length > 1) int.TryParse(args[1], out runs);
+                    runs = Math.Max(3, Math.Min(25, runs));
+                    RunBenchmarks(runs);
+                    return 0;
+                }
                 case "ledger":
                 {
                     Console.WriteLine("EVE CAPABILITY MATURITY LEDGER (R=Researched I=Impl U=Unit S=Sim W=WinInteg P=Physical V=PerfValidated)\n");
@@ -270,6 +278,24 @@ namespace Eve.Cli
                     Console.WriteLine("Imported portable profile. Condition: " + rep.ConditionHeadline);
                     return 0;
                 }
+                case "expect":
+                case "dismiss":
+                case "restore-exception":
+                {
+                    if (args.Length < 2) { Console.Error.WriteLine("Usage: eve-cli " + cmd + " <ruleId>"); return 2; }
+                    if (cmd == "restore-exception")
+                    {
+                        engine.RestoreIgnored(args[1], "");
+                        Console.WriteLine("Restored exception for: " + args[1]);
+                        return 0;
+                    }
+                    var rep = engine.ScanAndPlan(null, OperationMode.ComprehensiveTriage);
+                    bool ok = cmd == "expect"
+                        ? engine.MarkBehaviorAsExpected(args[1], "", args[1], rep.Capabilities)
+                        : engine.DismissObservation(args[1], args[1], rep.Capabilities);
+                    Console.WriteLine(ok ? ("Recorded " + cmd + " exception for: " + args[1]) : ("Refused: '" + args[1] + "' is a critical safety finding and cannot be hidden."));
+                    return ok ? 0 : 1;
+                }
                 case "exclude":
                 case "include":
                 {
@@ -284,9 +310,74 @@ namespace Eve.Cli
                 }
                 default:
                     Console.WriteLine("EVE True Tuner CLI");
-                    Console.WriteLine("Commands: scan | quick | investigate [id] | measure [cooling|frame_pacing] | experiment <ruleId> | capture <exe> [sec] [quality] | tune [--dry-run] [--include-optional] | verify | rollback | snapshot <file> | replay <file> | export <file> | import <file> | exclude <ruleId> | include <ruleId>");
+                    Console.WriteLine("Commands: scan | quick | investigate [id] | measure [cooling|frame_pacing] | experiment <ruleId> | benchmark [runs] | capture <exe> [sec] [quality] | tune [--dry-run] [--include-optional] | verify | rollback | snapshot <file> | replay <file> | export <file> | import <file> | exclude <ruleId> | include <ruleId>");
                     return 0;
             }
+        }
+
+        static double Percentile(System.Collections.Generic.List<double> sorted, double p)
+        {
+            if (sorted.Count == 0) return 0;
+            double idx = (sorted.Count - 1) * p;
+            int lo = (int)Math.Floor(idx), hi = (int)Math.Ceiling(idx);
+            return lo == hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+        }
+
+        static void RunBenchmarks(int runs)
+        {
+            var proc = System.Diagnostics.Process.GetCurrentProcess();
+            var probe = new WindowsSystemProbe();
+            var mut = new ReadOnlySimulationMutator();
+            var eng = new TrueTunerEngine(probe, mut);
+
+            // 1. Cold hardware discovery (invalidated static cache + fresh NVML/PDH)
+            probe.InvalidateStaticCache();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var coldCap = probe.Discover();
+            double coldMs = sw.Elapsed.TotalMilliseconds;
+
+            // 2. Warm live discovery (cached static topology, fresh live config + PDH 220ms + NVML + WMI health/services)
+            var warmDisc = new System.Collections.Generic.List<double>();
+            var fullRecon = new System.Collections.Generic.List<double>();
+            var ttfResult = new System.Collections.Generic.List<double>();
+            var cpuBefore = proc.TotalProcessorTime;
+            long gcBefore = GC.GetTotalMemory(true);
+            for (int i = 0; i < runs; i++)
+            {
+                sw.Restart();
+                var c = probe.Discover();
+                warmDisc.Add(sw.Elapsed.TotalMilliseconds);
+
+                double firstStageMs = -1;
+                sw.Restart();
+                eng.ScanAndPlan(st => { if (firstStageMs < 0 && st != null) firstStageMs = sw.Elapsed.TotalMilliseconds; }, OperationMode.ComprehensiveTriage);
+                fullRecon.Add(sw.Elapsed.TotalMilliseconds);
+                ttfResult.Add(firstStageMs > 0 ? firstStageMs : sw.Elapsed.TotalMilliseconds);
+            }
+            double cpuDeltaMs = (proc.TotalProcessorTime - cpuBefore).TotalMilliseconds;
+            long gcAfter = GC.GetTotalMemory(false);
+
+            // 3. Pure engine computation (in-memory SnapshotReplayProbe, 50 runs)
+            var simEng = new TrueTunerEngine(new SnapshotReplayProbe(coldCap), mut);
+            var pureComp = new System.Collections.Generic.List<double>();
+            for (int i = 0; i < 50; i++)
+            {
+                sw.Restart();
+                simEng.ScanAndPlan(null, OperationMode.ComprehensiveTriage);
+                pureComp.Add(sw.Elapsed.TotalMilliseconds);
+            }
+
+            warmDisc.Sort(); fullRecon.Sort(); ttfResult.Sort(); pureComp.Sort();
+            proc.Refresh();
+            Console.WriteLine(string.Format("EVE AXIOM BENCHMARK ({0} live runs, 50 pure-engine runs)", runs));
+            Console.WriteLine(string.Format("  Host: {0} | {1} | Sensors: {2}", coldCap.Cpu.Name, coldCap.PrimaryGpu != null ? coldCap.PrimaryGpu.Name : "No GPU", coldCap.Sensors.Count));
+            Console.WriteLine(string.Format("  Cold hardware discovery      : {0:0.0} ms (1 cold run, static cache invalidated)", coldMs));
+            Console.WriteLine(string.Format("  Warm live discovery          : median {0:0.0} ms | P95 {1:0.0} ms | min {2:0.0} ms | max {3:0.0} ms", Percentile(warmDisc, 0.50), Percentile(warmDisc, 0.95), warmDisc[0], warmDisc[warmDisc.Count - 1]));
+            Console.WriteLine(string.Format("  Time to first stage result   : median {0:0.0} ms | P95 {1:0.0} ms", Percentile(ttfResult, 0.50), Percentile(ttfResult, 0.95)));
+            Console.WriteLine(string.Format("  Full scan + reconciliation   : median {0:0.0} ms | P95 {1:0.0} ms", Percentile(fullRecon, 0.50), Percentile(fullRecon, 0.95)));
+            Console.WriteLine(string.Format("  Pure engine compute (in-mem) : median {0:0.00} ms | P95 {1:0.00} ms", Percentile(pureComp, 0.50), Percentile(pureComp, 0.95)));
+            Console.WriteLine(string.Format("  Process resources            : CPU {0:0.0} ms over {1} live cycles | Private {2:0.0} MB | Managed delta {3:+0.00;-0.00;0.00} MB | Handles {4}",
+                cpuDeltaMs, runs * 2, proc.PrivateMemorySize64 / 1048576.0, (gcAfter - gcBefore) / 1048576.0, proc.HandleCount));
         }
 
         static void PrintReport(EngineReport r, string modeLabel)

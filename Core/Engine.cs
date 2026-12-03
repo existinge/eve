@@ -351,7 +351,8 @@ namespace Eve.Core
             s1.Summary = "Complete";
             if (onStageUpdate != null) onStageUpdate(s1);
 
-            // Inject active ignored sub-item preferences into model facts (excluding any whose context materially changed)
+            // Inject active contextual exceptions (Ignored, Dismissed, ExpectedBehavior) into model facts
+            // Reevaluate automatically when relevant circumstances materially change; never hide critical safety issues.
             var activeIgnoredList = new List<IgnoredPreference>();
             if (State.IgnoredPreferences != null)
             {
@@ -361,10 +362,12 @@ namespace Eve.Core
                     if (IsCriticalSafetyFinding(pref.RuleId, model.Capabilities)) continue;
                     if (HasMateriallyChanged(pref, model.Capabilities))
                     {
-                        model.ReconciliationLog.Add("Reevaluated previously ignored item '" + pref.Label + "' due to materially changed system conditions.");
+                        model.ReconciliationLog.Add("Reevaluated '" + pref.Label + "' because system conditions materially changed.");
                         continue;
                     }
                     activeIgnoredList.Add(pref);
+                    if (pref.Kind == ExceptionKind.ExpectedBehavior && string.IsNullOrEmpty(pref.SubItemId))
+                        model.AddFact("user.expected." + pref.RuleId, "Preferences", !string.IsNullOrEmpty(pref.ContextDetail) ? pref.ContextDetail : pref.Label, "UserPreferences");
                     if (!string.IsNullOrEmpty(pref.SubItemId))
                     {
                         List<string> list;
@@ -387,7 +390,10 @@ namespace Eve.Core
                 var stageEvals = new List<RuleEvaluation>();
                 foreach (var r in stageRules)
                 {
-                    bool excl = IsRuleActivelyIgnored(r.Meta.Id, model.Capabilities);
+                    var activePref = GetActiveRuleException(r.Meta.Id, model.Capabilities);
+                    bool excl = activePref != null || State.ExcludedRuleIds.Contains(r.Meta.Id, StringComparer.OrdinalIgnoreCase);
+                    bool isExpected = activePref != null && activePref.Kind == ExceptionKind.ExpectedBehavior;
+                    bool isDismissed = activePref != null && activePref.Kind == ExceptionKind.DismissedObservation;
                     var ev = r.Evaluate(model, excl);
                     string expSuppressSummary;
                     if (!excl && ExperimentEngine.IsSuppressedByHistory(State, r.Meta.Id, model.Capabilities, out expSuppressSummary))
@@ -431,18 +437,30 @@ namespace Eve.Core
                         else if (r.Meta.Id == "cpu.timer_and_throttling") { canMeas = true; measId = "measure.frame_pacing"; measLbl = "Measure game"; }
                         else if (r.Meta.Id == "storage.headroom") { canMeas = true; measId = "inv.storage_and_trim"; measLbl = "Inspect storage"; }
                     }
+                    bool isInv = !ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.Investigate && !string.IsNullOrEmpty(r.Meta.InvestigationId);
+                    bool supportsMarkExpected = !isCritical && isInv && r.Meta.Id.Equals("gfx.unnecessary_activity", StringComparison.OrdinalIgnoreCase);
+                    bool supportsDismiss = !isCritical && (isInv || (!ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.MeasurementNeeded));
+
+                    string verifiedTitle = isExpected
+                        ? (!string.IsNullOrEmpty(activePref.ContextDetail) ? activePref.ContextDetail : (activePref.Label + " (expected behavior)"))
+                        : (!string.IsNullOrEmpty(r.Meta.VerifiedConditionTitle) ? r.Meta.VerifiedConditionTitle : r.Meta.Title);
+
                     var chk = new StageCheckRecord
                     {
                         CheckId = r.Meta.Id,
                         Title = r.Meta.Title,
-                        VerifiedConditionTitle = !string.IsNullOrEmpty(r.Meta.VerifiedConditionTitle) ? r.Meta.VerifiedConditionTitle : r.Meta.Title,
+                        VerifiedConditionTitle = verifiedTitle,
                         Outcome = ev.ExcludedByUser ? CheckOutcome.Passed : ev.CheckOutcome,
                         IsOptionalFix = ev.CheckOutcome == CheckOutcome.FixAvailable && ev.Meta.Class == InterventionClass.Optional,
-                        MetricBadge = !string.IsNullOrEmpty(ev.MetricBadge) ? ev.MetricBadge : ev.CurrentStateSummary,
-                        Summary = ev.CheckOutcome == CheckOutcome.Passed ? ev.CurrentStateSummary : r.Meta.Summary,
+                        MetricBadge = isExpected ? "Expected behavior" : (!string.IsNullOrEmpty(ev.MetricBadge) ? ev.MetricBadge : ev.CurrentStateSummary),
+                        Summary = isExpected
+                            ? ("Acknowledged as expected (" + ev.CurrentStateSummary + "). EVE still monitors for regressions or excessive overhead.")
+                            : (ev.CheckOutcome == CheckOutcome.Passed ? ev.CurrentStateSummary : r.Meta.Summary),
                         Consequence = r.Meta.WhyItMatters,
                         TechnicalEvidence = r.Meta.TechnicalDetail + " · Current: " + ev.CurrentStateSummary,
-                        DecisionReason = ev.ApplicabilityReason + (ev.SuppressedByReconciliation ? (" · " + ev.SuppressionReason) : ""),
+                        DecisionReason = isExpected
+                            ? "Marked as expected by user preference; excluded from attention alerts unless workload regresses."
+                            : (isDismissed ? "Dismissed by user observation preference." : (ev.ApplicabilityReason + (ev.SuppressedByReconciliation ? (" · " + ev.SuppressionReason) : ""))),
                         ActionId = !string.IsNullOrEmpty(r.Meta.InvestigationId) ? r.Meta.InvestigationId : r.Meta.Id,
                         ActionLabel = ev.CheckOutcome == CheckOutcome.Investigate ? "Investigate" : (ev.CheckOutcome == CheckOutcome.FixAvailable ? "Fix" : ""),
                         MeasureActionId = measId,
@@ -451,11 +469,16 @@ namespace Eve.Core
                         SupportsExperiment = expEligible,
                         ExperimentProposalText = expProposal,
                         ExperimentOutcomeNote = expNote,
-                        IsInvestigation = !ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.Investigate && !string.IsNullOrEmpty(r.Meta.InvestigationId),
+                        UserExceptionKind = activePref != null ? (ExceptionKind?)activePref.Kind : null,
+                        SupportsMarkExpected = supportsMarkExpected,
+                        SupportsDismiss = supportsDismiss,
+                        IsAcknowledgedExpected = isExpected,
+                        IsDismissedByUser = isDismissed,
+                        IsInvestigation = isInv,
                         IsFix = !ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.FixAvailable,
                         IsAutoSelected = !ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.FixAvailable && ev.Meta.Class == InterventionClass.Automatic,
                         CanIgnore = !isCritical,
-                        IsIgnoredByUser = ev.ExcludedByUser,
+                        IsIgnoredByUser = ev.ExcludedByUser && !isExpected,
                         SubItems = ev.SubItems ?? new List<SelectableSubItem>()
                     };
                     stage.Checks.Add(chk);
@@ -765,10 +788,12 @@ namespace Eve.Core
         public bool IsMutatorElevated { get { return _rawMutator.IsElevated; } }
         public void ReloadState() { LoadState(); }
 
-        // --- PERSISTENT RECOMMENDATION DISMISSAL (ZERO UAC, MATERIAL-CHANGE REEVALUATION, SAFETY GUARDRAILS) ---
+        // --- CONTEXTUAL EXCEPTIONS (IGNORE / DISMISS / EXPECTED BEHAVIOR, MATERIAL-CHANGE REEVALUATION, SAFETY GUARDRAILS) ---
         public bool IsCriticalSafetyFinding(string ruleId, SystemCapabilities cap)
         {
-            if (cap == null || string.IsNullOrEmpty(ruleId)) return false;
+            if (string.IsNullOrEmpty(ruleId)) return false;
+            if (ruleId.Equals("recovery.unresolved", StringComparison.OrdinalIgnoreCase)) return true;
+            if (cap == null) return false;
             if (ruleId.Equals("gfx.cooling_efficiency", StringComparison.OrdinalIgnoreCase) &&
                 (cap.IsThermallyConstrained || (cap.PrimaryGpu != null && cap.PrimaryGpu.IsThermallyThrottled == true)))
                 return true;
@@ -778,12 +803,23 @@ namespace Eve.Core
             return false;
         }
 
-        static string BuildContextSnapshot(string ruleId, SystemCapabilities cap)
+        static string BuildContextSnapshot(string ruleId, SystemCapabilities cap, ExceptionKind kind, out double baselinePowerW, out string detail)
         {
+            baselinePowerW = 0;
+            detail = "";
             if (cap == null) return "default";
             bool ramPressure = cap.TotalRamGB > 0 && (cap.AvailableRamGB < 4.0 || (cap.AvailableRamGB / cap.TotalRamGB) < 0.20);
             if (ruleId.Equals("debloat.startup_and_launchers", StringComparison.OrdinalIgnoreCase))
                 return ramPressure ? "ram_pressure" : "ram_ok";
+            if (kind == ExceptionKind.ExpectedBehavior && ruleId.Equals("gfx.unnecessary_activity", StringComparison.OrdinalIgnoreCase))
+            {
+                var pg = cap.PrimaryGpu;
+                baselinePowerW = (pg != null && pg.PowerDrawW.HasValue) ? Math.Round(pg.PowerDrawW.Value, 1) : 65.0;
+                bool obs = cap.RunningProcesses.Any(p => p.Equals("obs64", StringComparison.OrdinalIgnoreCase) || p.Equals("obs32", StringComparison.OrdinalIgnoreCase)) ||
+                           (pg != null && pg.ActiveGpuProcesses.Any(p => p.ProcessName.Equals("obs64", StringComparison.OrdinalIgnoreCase)));
+                detail = obs ? "Background recording (OBS) marked as expected" : "Background graphics workload marked as expected";
+                return obs ? "gpu_expected_obs" : "gpu_expected_general";
+            }
             return "default";
         }
 
@@ -795,37 +831,83 @@ namespace Eve.Core
                 bool nowPressure = cap.AvailableRamGB < 4.0 || (cap.AvailableRamGB / cap.TotalRamGB) < 0.20;
                 if (nowPressure) return true; // Materially changed: user now has memory pressure!
             }
+            if (pref.Kind == ExceptionKind.ExpectedBehavior && pref.RuleId.Equals("gfx.unnecessary_activity", StringComparison.OrdinalIgnoreCase))
+            {
+                var pg = cap.PrimaryGpu;
+                if (pg != null && pg.IsThermallyThrottled == true) return true;
+                // Reevaluate if duplicate capture turns on (e.g., Game DVR enabled alongside OBS)
+                bool obsRunning = cap.RunningProcesses.Any(p => p.Equals("obs64", StringComparison.OrdinalIgnoreCase)) ||
+                                  (pg != null && pg.ActiveGpuProcesses.Any(p => p.ProcessName.Equals("obs64", StringComparison.OrdinalIgnoreCase)));
+                if (obsRunning && cap.Os != null && cap.Os.GameDvrEnabled == true) return true;
+                // Reevaluate if OBS switched to software x264 on discrete GPU or has genuinely excessive 3D compositing overhead (>=15%)
+                if (obsRunning && cap.ObsConfig != null && !string.IsNullOrEmpty(cap.ObsConfig.Encoder) &&
+                    cap.ObsConfig.Encoder.IndexOf("x264", StringComparison.OrdinalIgnoreCase) >= 0 && pg != null && !pg.IsIntegrated)
+                    return true;
+                if (pg != null && pg.ActiveGpuProcesses.Any(p => p.ProcessName.Equals("obs64", StringComparison.OrdinalIgnoreCase) && p.Util3DPct >= 15.0))
+                    return true;
+                // Reevaluate if GPU power surges well beyond acknowledged baseline (+45W above baseline, tolerating ordinary fluctuations)
+                if (pg != null && pg.PowerDrawW.HasValue && pref.BaselinePowerW > 0 && pg.PowerDrawW.Value > pref.BaselinePowerW + 45.0)
+                    return true;
+            }
             return false;
+        }
+
+        public bool RecordException(string ruleId, string subItemId, string label, ExceptionKind kind, SystemCapabilities currentCap = null)
+        {
+            var cap = currentCap ?? (LastModel != null ? LastModel.Capabilities : null);
+            if (IsCriticalSafetyFinding(ruleId, cap)) return false; // Never conceal critical hardware/stability/recovery risks!
+
+            if (State.IgnoredPreferences == null) State.IgnoredPreferences = new List<IgnoredPreference>();
+            subItemId = subItemId ?? "";
+            double basePower; string detail;
+            string snap = BuildContextSnapshot(ruleId, cap, kind, out basePower, out detail);
+            var existing = State.IgnoredPreferences.FirstOrDefault(p =>
+                p.RuleId.Equals(ruleId, StringComparison.OrdinalIgnoreCase) &&
+                (p.SubItemId ?? "").Equals(subItemId, StringComparison.OrdinalIgnoreCase));
+            if (existing != null)
+            {
+                existing.Kind = kind;
+                existing.ContextSnapshot = snap;
+                existing.BaselinePowerW = basePower;
+                existing.ContextDetail = detail;
+                existing.IgnoredAtUtc = DateTime.UtcNow;
+                if (!string.IsNullOrEmpty(label)) existing.Label = label;
+                return SaveState();
+            }
+
+            var pref = new IgnoredPreference
+            {
+                RuleId = ruleId,
+                SubItemId = subItemId,
+                Label = !string.IsNullOrEmpty(label) ? label : (string.IsNullOrEmpty(subItemId) ? ruleId : subItemId),
+                Kind = kind,
+                IgnoredAtUtc = DateTime.UtcNow,
+                ContextSnapshot = snap,
+                BaselinePowerW = basePower,
+                ContextDetail = detail
+            };
+            State.IgnoredPreferences.Add(pref);
+            if (!SaveState())
+            {
+                State.IgnoredPreferences.Remove(pref);
+                return false;
+            }
+            return true;
         }
 
         public bool IgnoreRecommendation(string ruleId, string subItemId, string label, SystemCapabilities currentCap = null)
         {
-            var cap = currentCap ?? (LastModel != null ? LastModel.Capabilities : null);
-            if (IsCriticalSafetyFinding(ruleId, cap)) return false; // Never conceal critical hardware/stability risks!
+            return RecordException(ruleId, subItemId, label, ExceptionKind.IgnoredRecommendation, currentCap);
+        }
 
-            if (State.IgnoredPreferences == null) State.IgnoredPreferences = new List<IgnoredPreference>();
-            subItemId = subItemId ?? "";
-            bool exists = State.IgnoredPreferences.Any(p =>
-                p.RuleId.Equals(ruleId, StringComparison.OrdinalIgnoreCase) &&
-                (p.SubItemId ?? "").Equals(subItemId, StringComparison.OrdinalIgnoreCase));
-            if (!exists)
-            {
-                var pref = new IgnoredPreference
-                {
-                    RuleId = ruleId,
-                    SubItemId = subItemId,
-                    Label = !string.IsNullOrEmpty(label) ? label : (string.IsNullOrEmpty(subItemId) ? ruleId : subItemId),
-                    IgnoredAtUtc = DateTime.UtcNow,
-                    ContextSnapshot = BuildContextSnapshot(ruleId, cap)
-                };
-                State.IgnoredPreferences.Add(pref);
-                if (!SaveState())
-                {
-                    State.IgnoredPreferences.Remove(pref);   // never claim a preference was stored when it was not
-                    return false;
-                }
-            }
-            return true;
+        public bool DismissObservation(string ruleId, string label, SystemCapabilities currentCap = null)
+        {
+            return RecordException(ruleId, "", label, ExceptionKind.DismissedObservation, currentCap);
+        }
+
+        public bool MarkBehaviorAsExpected(string ruleId, string subItemId, string label, SystemCapabilities currentCap = null)
+        {
+            return RecordException(ruleId, subItemId, label, ExceptionKind.ExpectedBehavior, currentCap);
         }
 
         public int IgnoreRemainingRecommendations(EngineReport report)
@@ -868,15 +950,20 @@ namespace Eve.Core
             SaveState();
         }
 
+        IgnoredPreference GetActiveRuleException(string ruleId, SystemCapabilities cap)
+        {
+            if (State.IgnoredPreferences == null) return null;
+            var pref = State.IgnoredPreferences.FirstOrDefault(p =>
+                p.RuleId.Equals(ruleId, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(p.SubItemId));
+            if (pref == null) return null;
+            if (IsCriticalSafetyFinding(ruleId, cap)) return null;
+            return HasMateriallyChanged(pref, cap) ? null : pref;
+        }
+
         bool IsRuleActivelyIgnored(string ruleId, SystemCapabilities cap)
         {
             if (State.ExcludedRuleIds.Contains(ruleId, StringComparer.OrdinalIgnoreCase)) return true;
-            if (State.IgnoredPreferences == null) return false;
-            var pref = State.IgnoredPreferences.FirstOrDefault(p =>
-                p.RuleId.Equals(ruleId, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(p.SubItemId));
-            if (pref == null) return false;
-            if (IsCriticalSafetyFinding(ruleId, cap)) return false;
-            return !HasMateriallyChanged(pref, cap);
+            return GetActiveRuleException(ruleId, cap) != null;
         }
 
         public TuningSessionRecord ExecuteManifest(ExecutionManifest manifest)

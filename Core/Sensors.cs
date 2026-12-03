@@ -112,7 +112,7 @@ namespace Eve.Core
                 });
             }
 
-            if (gpuOk || dpcOk) System.Threading.Thread.Sleep(160);
+            if (gpuOk || dpcOk) System.Threading.Thread.Sleep(220);
 
             if (gpuOk && gpuCat != null && gpuT0 != null)
             {
@@ -258,11 +258,16 @@ namespace Eve.Core
         {
             var readings = new List<SensorReading>();
             DateTime now = DateTime.UtcNow;
-            var nvGpu = cap.Gpus.FirstOrDefault(g => string.Equals(g.Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase));
-            if (nvGpu == null) return readings;
+            var nvGpus = cap.Gpus.Where(g => string.Equals(g.Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (nvGpus.Count == 0) return readings;
 
-            bool gotTelemetry = NvmlNative.TryReadGpu(nvGpu);
-            if (!gotTelemetry)
+            var nvSamples = NvmlNative.EnumerateAndReadAll();
+            int boundCount = BindNvmlSamplesToAdapters(cap.Gpus, nvSamples);
+            var nvGpu = cap.PrimaryGpu != null && string.Equals(cap.PrimaryGpu.Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase)
+                ? cap.PrimaryGpu
+                : nvGpus[0];
+
+            if (boundCount == 0)
             {
                 string line = RunNvidiaSmi();
                 if (string.IsNullOrWhiteSpace(line))
@@ -400,16 +405,132 @@ namespace Eve.Core
             }
             catch { return null; }
         }
+        public static int BindNvmlSamplesToAdapters(List<GpuInfo> gpus, List<NvmlAdapterSample> samples)
+        {
+            if (gpus == null || samples == null || gpus.Count == 0 || samples.Count == 0) return 0;
+            var nvGpus = gpus.Where(g => g != null && string.Equals(g.Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (nvGpus.Count == 0) return 0;
+
+            var assignedGpus = new HashSet<GpuInfo>();
+            var assignedSamples = new HashSet<NvmlAdapterSample>();
+            int bound = 0;
+
+            // 1. Exact stable DeviceUuid match
+            foreach (var g in nvGpus)
+            {
+                if (string.IsNullOrWhiteSpace(g.DeviceUuid)) continue;
+                var m = samples.FirstOrDefault(s => !assignedSamples.Contains(s) && string.Equals(s.Uuid, g.DeviceUuid, StringComparison.OrdinalIgnoreCase));
+                if (m != null) { ApplyNvmlSample(g, m); assignedGpus.Add(g); assignedSamples.Add(m); bound++; }
+            }
+
+            // 2. Exact PCI BusId match
+            foreach (var g in nvGpus)
+            {
+                if (assignedGpus.Contains(g) || string.IsNullOrWhiteSpace(g.PciBusId)) continue;
+                var m = samples.FirstOrDefault(s => !assignedSamples.Contains(s) && string.Equals(s.PciBusId, g.PciBusId, StringComparison.OrdinalIgnoreCase));
+                if (m != null) { ApplyNvmlSample(g, m); assignedGpus.Add(g); assignedSamples.Add(m); bound++; }
+            }
+
+            // 3. Normalized NVIDIA adapter Name match (supports multi-GPU mixed models without assuming index 0)
+            foreach (var g in nvGpus)
+            {
+                if (assignedGpus.Contains(g) || string.IsNullOrWhiteSpace(g.Name)) continue;
+                string gNorm = NormalizeGpuName(g.Name);
+                var m = samples.FirstOrDefault(s => !assignedSamples.Contains(s) && !string.IsNullOrWhiteSpace(s.Name) &&
+                    (NormalizeGpuName(s.Name) == gNorm || gNorm.Contains(NormalizeGpuName(s.Name)) || NormalizeGpuName(s.Name).Contains(gNorm)));
+                if (m != null) { ApplyNvmlSample(g, m); assignedGpus.Add(g); assignedSamples.Add(m); bound++; }
+            }
+
+            // 4. Deterministic fallback among remaining unmatched NVIDIA adapters ONLY (never binds to AMD/Intel)
+            foreach (var g in nvGpus)
+            {
+                if (assignedGpus.Contains(g)) continue;
+                var m = samples.FirstOrDefault(s => !assignedSamples.Contains(s));
+                if (m == null) break;
+                ApplyNvmlSample(g, m); assignedGpus.Add(g); assignedSamples.Add(m); bound++;
+            }
+            return bound;
+        }
+
+        static string NormalizeGpuName(string name)
+        {
+            return (name ?? "").Replace("NVIDIA", "").Replace("GeForce", "").Replace("(R)", "").Replace("(TM)", "").Trim().ToLowerInvariant();
+        }
+
+        static void ApplyNvmlSample(GpuInfo g, NvmlAdapterSample s)
+        {
+            if (!string.IsNullOrEmpty(s.Uuid)) g.DeviceUuid = s.Uuid;
+            if (!string.IsNullOrEmpty(s.PciBusId)) g.PciBusId = s.PciBusId;
+            if (!string.IsNullOrEmpty(s.DriverVersion)) g.DriverVersion = s.DriverVersion;
+            if (s.TempC.HasValue) g.TempC = s.TempC;
+            if (s.PowerDrawW.HasValue) g.PowerDrawW = s.PowerDrawW;
+            if (s.PowerLimitW.HasValue) g.PowerLimitW = s.PowerLimitW;
+            if (s.PowerMaxW.HasValue) g.PowerMaxW = s.PowerMaxW;
+            if (s.ClockMHz.HasValue) g.ClockMHz = s.ClockMHz;
+            if (s.MemClockMHz.HasValue) g.MemClockMHz = s.MemClockMHz;
+            if (s.UtilPct.HasValue) g.UtilPct = s.UtilPct;
+            if (s.EncPct.HasValue) g.EncPct = s.EncPct;
+            if (s.FanPct.HasValue) g.FanPct = s.FanPct;
+            if (s.VramTotalMB.HasValue) g.VramTotalMB = s.VramTotalMB;
+            if (s.VramUsedMB.HasValue) g.VramUsedMB = s.VramUsedMB;
+            if (!string.IsNullOrEmpty(s.PState)) g.PState = s.PState;
+            if (s.PcieGen.HasValue) g.PcieGenCurrent = s.PcieGen.Value;
+            if (s.PcieWidth.HasValue) g.PcieWidthCurrent = s.PcieWidth.Value;
+            if (!string.IsNullOrEmpty(s.ThrottleHex)) g.ThrottleReasonHex = s.ThrottleHex;
+            if (s.IsThermallyThrottled.HasValue) g.IsThermallyThrottled = s.IsThermallyThrottled;
+        }
     }
 
-    // Fast in-process native NVML binding (avoids spawning nvidia-smi.exe on every scan; cached handle across calls).
-    internal static class NvmlNative
+    public class NvmlAdapterSample
+    {
+        public int Index;
+        public string Uuid = "";
+        public string Name = "";
+        public string PciBusId = "";
+        public string DriverVersion = "";
+        public double? TempC;
+        public double? PowerDrawW;
+        public double? PowerLimitW;
+        public double? PowerMaxW;
+        public int? ClockMHz;
+        public int? MemClockMHz;
+        public int? UtilPct;
+        public int? EncPct;
+        public int? FanPct;
+        public int? VramTotalMB;
+        public int? VramUsedMB;
+        public string PState = "";
+        public int? PcieGen;
+        public int? PcieWidth;
+        public string ThrottleHex = "";
+        public bool? IsThermallyThrottled;
+    }
+
+    // Multi-GPU native NVML binding with handle invalidation on driver reset / GPU lost errors.
+    public static class NvmlNative
     {
         [StructLayout(LayoutKind.Sequential)] struct NvmlUtil { public uint gpu; public uint memory; }
         [StructLayout(LayoutKind.Sequential)] struct NvmlMem { public ulong total; public ulong free; public ulong used; }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+        struct NvmlPciInfo
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 16)] public string busIdLegacy;
+            public uint domain;
+            public uint bus;
+            public uint device;
+            public uint pciDeviceId;
+            public uint pciSubSystemId;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string busId;
+        }
+
         [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlInit_v2();
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlShutdown();
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetCount_v2(out uint count);
         [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetHandleByIndex_v2(uint idx, out IntPtr dev);
-        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlSystemGetDriverVersion(StringBuilder sb, uint len);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)] static extern int nvmlDeviceGetUUID(IntPtr d, StringBuilder sb, uint len);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)] static extern int nvmlDeviceGetName(IntPtr d, StringBuilder sb, uint len);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetPciInfo_v3(IntPtr d, out NvmlPciInfo pci);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)] static extern int nvmlSystemGetDriverVersion(StringBuilder sb, uint len);
         [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetTemperature(IntPtr d, int sensor, out uint temp);
         [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetPowerUsage(IntPtr d, out uint mw);
         [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetEnforcedPowerLimit(IntPtr d, out uint mw);
@@ -425,53 +546,121 @@ namespace Eve.Core
         [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetCurrPcieLinkWidth(IntPtr d, out uint width);
 
         static readonly object LockObj = new object();
-        static bool _initAttempted = false;
-        static IntPtr _dev0 = IntPtr.Zero;
+        static bool _initialized = false;
         static string _driverVer = "";
+        static List<Tuple<IntPtr, string, string, string>> _handles = new List<Tuple<IntPtr, string, string, string>>();
 
-        public static bool TryReadGpu(GpuInfo nvGpu)
+        public static bool IsResetErrorCode(int rc)
         {
-            try
+            // NVML_ERROR_UNINITIALIZED=1, INVALID_ARGUMENT=2, GPU_IS_LOST=15, RESET_REQUIRED=16
+            return rc == 1 || rc == 2 || rc == 15 || rc == 16;
+        }
+
+        public static void InvalidateCache()
+        {
+            lock (LockObj)
             {
-                IntPtr dev;
+                if (_initialized) { try { nvmlShutdown(); } catch { } }
+                _initialized = false;
+                _driverVer = "";
+                _handles.Clear();
+            }
+        }
+
+        static bool EnsureHandles()
+        {
+            lock (LockObj)
+            {
+                if (_initialized && _handles.Count > 0) return true;
+                try
+                {
+                    if (nvmlInit_v2() != 0) return false;
+                    _initialized = true;
+                    var sbDrv = new StringBuilder(64);
+                    if (nvmlSystemGetDriverVersion(sbDrv, 64) == 0) _driverVer = sbDrv.ToString().Trim();
+                    uint count;
+                    if (nvmlDeviceGetCount_v2(out count) != 0 || count == 0) return false;
+                    _handles.Clear();
+                    for (uint i = 0; i < count; i++)
+                    {
+                        IntPtr dev;
+                        if (nvmlDeviceGetHandleByIndex_v2(i, out dev) != 0 || dev == IntPtr.Zero) continue;
+                        var sbUuid = new StringBuilder(96);
+                        var sbName = new StringBuilder(96);
+                        string uuid = nvmlDeviceGetUUID(dev, sbUuid, 96) == 0 ? sbUuid.ToString().Trim() : ("NVML-" + i);
+                        string name = nvmlDeviceGetName(dev, sbName, 96) == 0 ? sbName.ToString().Trim() : "";
+                        string busId = "";
+                        try
+                        {
+                            NvmlPciInfo pci;
+                            if (nvmlDeviceGetPciInfo_v3(dev, out pci) == 0)
+                                busId = !string.IsNullOrEmpty(pci.busId) ? pci.busId.Trim() : (pci.busIdLegacy ?? "").Trim();
+                        }
+                        catch { }
+                        _handles.Add(Tuple.Create(dev, uuid, name, busId));
+                    }
+                    return _handles.Count > 0;
+                }
+                catch { return false; }
+            }
+        }
+
+        public static List<NvmlAdapterSample> EnumerateAndReadAll()
+        {
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                if (!EnsureHandles()) return new List<NvmlAdapterSample>();
+                List<Tuple<IntPtr, string, string, string>> snapshot;
+                string drv;
                 lock (LockObj)
                 {
-                    if (!_initAttempted)
-                    {
-                        _initAttempted = true;
-                        if (nvmlInit_v2() == 0 && nvmlDeviceGetHandleByIndex_v2(0, out _dev0) == 0)
-                        {
-                            var sb = new StringBuilder(64);
-                            if (nvmlSystemGetDriverVersion(sb, 64) == 0) _driverVer = sb.ToString().Trim();
-                        }
-                    }
-                    dev = _dev0;
+                    snapshot = new List<Tuple<IntPtr, string, string, string>>(_handles);
+                    drv = _driverVer;
                 }
-                if (dev == IntPtr.Zero) return false;
 
-                if (!string.IsNullOrEmpty(_driverVer)) nvGpu.DriverVersion = _driverVer;
-                uint temp; if (nvmlDeviceGetTemperature(dev, 0, out temp) == 0) nvGpu.TempC = temp;
-                uint mw; if (nvmlDeviceGetPowerUsage(dev, out mw) == 0) nvGpu.PowerDrawW = Math.Round(mw / 1000.0, 2);
-                uint pl; if (nvmlDeviceGetEnforcedPowerLimit(dev, out pl) == 0) nvGpu.PowerLimitW = Math.Round(pl / 1000.0, 1);
-                uint minMw, maxMw; if (nvmlDeviceGetPowerManagementLimitConstraints(dev, out minMw, out maxMw) == 0) nvGpu.PowerMaxW = Math.Round(maxMw / 1000.0, 1);
-                uint gr; if (nvmlDeviceGetClockInfo(dev, 0, out gr) == 0) nvGpu.ClockMHz = (int)gr;
-                uint mc; if (nvmlDeviceGetClockInfo(dev, 2, out mc) == 0) nvGpu.MemClockMHz = (int)mc;
-                NvmlUtil ut; if (nvmlDeviceGetUtilizationRates(dev, out ut) == 0) nvGpu.UtilPct = (int)ut.gpu;
-                uint eu, ep; if (nvmlDeviceGetEncoderUtilization(dev, out eu, out ep) == 0) nvGpu.EncPct = (int)eu;
-                uint fan; if (nvmlDeviceGetFanSpeed(dev, out fan) == 0) nvGpu.FanPct = (int)fan;
-                NvmlMem mem; if (nvmlDeviceGetMemoryInfo(dev, out mem) == 0) { nvGpu.VramTotalMB = (int)Math.Round(mem.total / 1048576.0); nvGpu.VramUsedMB = (int)Math.Round(mem.used / 1048576.0); }
-                int ps; if (nvmlDeviceGetPerformanceState(dev, out ps) == 0 && ps >= 0 && ps <= 15) nvGpu.PState = "P" + ps;
-                uint pg; if (nvmlDeviceGetCurrPcieLinkGeneration(dev, out pg) == 0) nvGpu.PcieGenCurrent = (int)pg;
-                uint pw; if (nvmlDeviceGetCurrPcieLinkWidth(dev, out pw) == 0) nvGpu.PcieWidthCurrent = (int)pw;
-                ulong thr;
-                if (nvmlDeviceGetCurrentClocksThrottleReasons(dev, out thr) == 0)
+                var list = new List<NvmlAdapterSample>();
+                bool needsReset = false;
+                for (int i = 0; i < snapshot.Count; i++)
                 {
-                    nvGpu.ThrottleReasonHex = "0x" + thr.ToString("x16");
-                    nvGpu.IsThermallyThrottled = ((thr & 0x60UL) != 0);
+                    var h = snapshot[i];
+                    IntPtr dev = h.Item1;
+                    var s = new NvmlAdapterSample { Index = i, Uuid = h.Item2, Name = h.Item3, PciBusId = h.Item4, DriverVersion = drv };
+                    try
+                    {
+                        uint temp; int rcT = nvmlDeviceGetTemperature(dev, 0, out temp);
+                        if (rcT == 0) s.TempC = temp; else if (IsResetErrorCode(rcT)) { needsReset = true; break; }
+                        uint mw; int rcP = nvmlDeviceGetPowerUsage(dev, out mw);
+                        if (rcP == 0) s.PowerDrawW = Math.Round(mw / 1000.0, 2); else if (IsResetErrorCode(rcP)) { needsReset = true; break; }
+                        uint pl; if (nvmlDeviceGetEnforcedPowerLimit(dev, out pl) == 0) s.PowerLimitW = Math.Round(pl / 1000.0, 1);
+                        uint minMw, maxMw; if (nvmlDeviceGetPowerManagementLimitConstraints(dev, out minMw, out maxMw) == 0) s.PowerMaxW = Math.Round(maxMw / 1000.0, 1);
+                        uint gr; if (nvmlDeviceGetClockInfo(dev, 0, out gr) == 0) s.ClockMHz = (int)gr;
+                        uint mc; if (nvmlDeviceGetClockInfo(dev, 2, out mc) == 0) s.MemClockMHz = (int)mc;
+                        NvmlUtil ut; if (nvmlDeviceGetUtilizationRates(dev, out ut) == 0) s.UtilPct = (int)ut.gpu;
+                        uint eu, ep; if (nvmlDeviceGetEncoderUtilization(dev, out eu, out ep) == 0) s.EncPct = (int)eu;
+                        uint fan; if (nvmlDeviceGetFanSpeed(dev, out fan) == 0) s.FanPct = (int)fan;
+                        NvmlMem mem; if (nvmlDeviceGetMemoryInfo(dev, out mem) == 0) { s.VramTotalMB = (int)Math.Round(mem.total / 1048576.0); s.VramUsedMB = (int)Math.Round(mem.used / 1048576.0); }
+                        int ps; if (nvmlDeviceGetPerformanceState(dev, out ps) == 0 && ps >= 0 && ps <= 15) s.PState = "P" + ps;
+                        uint pg; if (nvmlDeviceGetCurrPcieLinkGeneration(dev, out pg) == 0) s.PcieGen = (int)pg;
+                        uint pw; if (nvmlDeviceGetCurrPcieLinkWidth(dev, out pw) == 0) s.PcieWidth = (int)pw;
+                        ulong thr;
+                        if (nvmlDeviceGetCurrentClocksThrottleReasons(dev, out thr) == 0)
+                        {
+                            s.ThrottleHex = "0x" + thr.ToString("x16");
+                            s.IsThermallyThrottled = ((thr & 0x60UL) != 0);
+                        }
+                        if (s.TempC.HasValue || s.PowerDrawW.HasValue) list.Add(s);
+                    }
+                    catch { needsReset = true; break; }
                 }
-                return nvGpu.TempC.HasValue || nvGpu.PowerDrawW.HasValue;
+
+                if (needsReset)
+                {
+                    InvalidateCache();
+                    continue;
+                }
+                return list;
             }
-            catch { return false; }
+            return new List<NvmlAdapterSample>();
         }
     }
 

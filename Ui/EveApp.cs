@@ -121,6 +121,7 @@ namespace Eve.Ui
         readonly Button _primaryBtn, _undoBtn, _btnPopOut;
         readonly HashSet<int> _expandedStages = new HashSet<int>();
         readonly HashSet<int> _expandedEvidence = new HashSet<int>();
+        readonly HashSet<int> _expandedRawDiagnostics = new HashSet<int>();
         readonly HashSet<string> _expandedSubFixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> _selectedFixIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, HashSet<string>> _selectedSubItems = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
@@ -425,15 +426,40 @@ namespace Eve.Ui
             return TrayVisualState.Standby;
         }
 
+        static string FormatFreshnessAge(DateTime capturedUtc)
+        {
+            if (capturedUtc == DateTime.MinValue) return "previous scan";
+            var age = DateTime.UtcNow - capturedUtc;
+            if (age.TotalSeconds < 10) return "just now";
+            if (age.TotalMinutes < 1) return string.Format("{0:0}s ago", age.TotalSeconds);
+            if (age.TotalHours < 1) return string.Format("{0:0}m ago", age.TotalMinutes);
+            return string.Format("{0:0}h ago", age.TotalHours);
+        }
+
         public void ScanAsync()
         {
             if (_busy) return;
             _busy = true;
             _primaryBtn.IsEnabled = false;
-            _subtext.Text = "Running comprehensive triage...";
+            // Never present cached results as freshly measured: display honest age while updating live sensors off-thread.
+            if (_lastReport != null && _lastReport.Capabilities != null)
+            {
+                _subtext.Text = string.Format("Showing results from {0} · Updating live sensors...", FormatFreshnessAge(_lastReport.Capabilities.CapturedAt));
+            }
+            else
+            {
+                _subtext.Text = "Inspecting hardware & live sensors...";
+            }
             EmitTrayState(TrayVisualState.Investigating);
 
-            Task.Run(() => _engine.ScanAndPlan(null, OperationMode.ComprehensiveTriage)).ContinueWith(t =>
+            Task.Run(() => _engine.ScanAndPlan(st =>
+            {
+                if (st == null) return;
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_busy) _subtext.Text = string.Format("Checking stage {0}/8: {1}...", st.StageNumber, st.Name);
+                }));
+            }, OperationMode.ComprehensiveTriage)).ContinueWith(t =>
             {
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
@@ -861,7 +887,7 @@ namespace Eve.Ui
                 hdr.Children.Add(restoreAll);
             }
             var toggle = MakeLinkBtn(
-                (_ignoredExpanded ? "\uE70E  " : "\uE70D  ") + "Ignored recommendations (" + r.ActiveIgnored.Count + ")",
+                (_ignoredExpanded ? "\uE70E  " : "\uE70D  ") + "Preferences & exceptions (" + r.ActiveIgnored.Count + ")",
                 () =>
                 {
                     _ignoredExpanded = !_ignoredExpanded;
@@ -879,6 +905,8 @@ namespace Eve.Ui
                 {
                     string rid = pref.RuleId;
                     string sid = pref.SubItemId ?? "";
+                    string kindTag = pref.Kind == ExceptionKind.ExpectedBehavior ? "Expected"
+                                   : (pref.Kind == ExceptionKind.DismissedObservation ? "Dismissed" : "Ignored");
                     var row = new DockPanel { Margin = new Thickness(0, 3, 0, 3) };
                     var restBtn = MakeLinkBtn("Restore", () =>
                     {
@@ -890,9 +918,9 @@ namespace Eve.Ui
                     row.Children.Add(restBtn);
                     row.Children.Add(new TextBlock
                     {
-                        Text = pref.Label,
+                        Text = kindTag + " · " + pref.Label,
                         FontSize = 11,
-                        Foreground = BrMuted,
+                        Foreground = pref.Kind == ExceptionKind.ExpectedBehavior ? BrSubText : BrMuted,
                         VerticalAlignment = VerticalAlignment.Center,
                         TextTrimming = TextTrimming.CharacterEllipsis
                     });
@@ -1115,6 +1143,32 @@ namespace Eve.Ui
                         var btn = MakeCompactActionBtn("Investigate", () => RunInvestigationAsync(invId));
                         DockPanel.SetDock(btn, Dock.Right);
                         actionRow.Children.Add(btn);
+                        if (chk.SupportsMarkExpected)
+                        {
+                            string expId = chk.CheckId;
+                            string expLbl = chk.Title;
+                            var markBtn = MakeLinkBtn("Mark expected", () =>
+                            {
+                                _engine.MarkBehaviorAsExpected(expId, "", expLbl, r.Capabilities);
+                                ScanAsync();
+                            });
+                            markBtn.Margin = new Thickness(8, 0, 8, 0);
+                            DockPanel.SetDock(markBtn, Dock.Right);
+                            actionRow.Children.Add(markBtn);
+                        }
+                        else if (chk.SupportsDismiss)
+                        {
+                            string disId = chk.CheckId;
+                            string disLbl = chk.Title;
+                            var disBtn = MakeLinkBtn("Dismiss", () =>
+                            {
+                                _engine.DismissObservation(disId, disLbl, r.Capabilities);
+                                ScanAsync();
+                            });
+                            disBtn.Margin = new Thickness(8, 0, 8, 0);
+                            DockPanel.SetDock(disBtn, Dock.Right);
+                            actionRow.Children.Add(disBtn);
+                        }
                     }
                     else if (chk.CanMeasure && completedInv == null)
                     {
@@ -1123,6 +1177,19 @@ namespace Eve.Ui
                         var btn = MakeCompactActionBtn(mLbl, () => RunMeasurementAsync(mId, stageNum));
                         DockPanel.SetDock(btn, Dock.Right);
                         actionRow.Children.Add(btn);
+                        if (chk.SupportsDismiss)
+                        {
+                            string disId = chk.CheckId;
+                            string disLbl = chk.Title;
+                            var disBtn = MakeLinkBtn("Dismiss", () =>
+                            {
+                                _engine.DismissObservation(disId, disLbl, r.Capabilities);
+                                ScanAsync();
+                            });
+                            disBtn.Margin = new Thickness(8, 0, 8, 0);
+                            DockPanel.SetDock(disBtn, Dock.Right);
+                            actionRow.Children.Add(disBtn);
+                        }
                     }
                     else if (chk.IsFix && chk.CanIgnore)
                     {
@@ -1245,8 +1312,33 @@ namespace Eve.Ui
                     expPanel.Children.Add(card);
                 }
 
-                // 2. Concise passed checks (established conditions only — never falsely show ignored items as fixed/verified!)
-                foreach (var passed in st.Checks.Where(c => c.Outcome == CheckOutcome.Passed && !c.IsIgnoredByUser))
+                // 1b. Concise informational cross-component notes (neutral text — never buried in technical wall or misused amber!)
+                foreach (var crossNote in st.CrossComponentInputs)
+                {
+                    expPanel.Children.Add(new TextBlock
+                    {
+                        Text = "Cross-system · " + crossNote,
+                        FontSize = 10.5,
+                        Foreground = BrSubText,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, 2, 0, 4)
+                    });
+                }
+
+                // 2a. Acknowledged intentional behaviors (subtle green/neutral — distinct from optimized/fixed!)
+                foreach (var ack in st.Checks.Where(c => c.IsAcknowledgedExpected))
+                {
+                    var aRow = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+                    var ackTag = new TextBlock { Text = "Expected", FontSize = 10, Foreground = BrOk, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                    DockPanel.SetDock(ackTag, Dock.Right);
+                    aRow.Children.Add(ackTag);
+                    aRow.Children.Add(new TextBlock { Text = "\uE91F", FontFamily = FluentIcons, FontSize = 9, Foreground = BrOk, Width = 15, VerticalAlignment = VerticalAlignment.Center });
+                    aRow.Children.Add(new TextBlock { Text = ack.VerifiedConditionTitle, FontSize = 11, Foreground = BrSubText, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
+                    expPanel.Children.Add(aRow);
+                }
+
+                // 2b. Concise routine verified conditions (never falsely show ignored/dismissed items as verified!)
+                foreach (var passed in st.Checks.Where(c => c.Outcome == CheckOutcome.Passed && !c.IsIgnoredByUser && !c.IsAcknowledgedExpected))
                 {
                     var pRow = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
                     pRow.Children.Add(new TextBlock { Text = "\uE73E", FontFamily = FluentIcons, FontSize = 9.5, Foreground = BrOk, Width = 15, VerticalAlignment = VerticalAlignment.Center });
@@ -1255,9 +1347,9 @@ namespace Eve.Ui
                     expPanel.Children.Add(pRow);
                 }
 
-                // 3. Collapsible "Technical evidence" progressive disclosure (collapsed by default!)
+                // 3. Level 2 ("Technical details") + Level 3 ("Raw diagnostics" + "Copy diagnostics") progressive disclosure
                 bool showTech = _expandedEvidence.Contains(st.StageNumber);
-                var techToggle = MakeLinkBtn(showTech ? "Hide technical evidence" : "Technical evidence & coverage (" + st.ExecutedCheckCount + " checked)", () =>
+                var techToggle = MakeLinkBtn(showTech ? "Hide technical details" : "Technical details", () =>
                 {
                     if (_expandedEvidence.Contains(stageNum)) _expandedEvidence.Remove(stageNum);
                     else _expandedEvidence.Add(stageNum);
@@ -1276,30 +1368,23 @@ namespace Eve.Ui
                         techPanel.Children.Add(new TextBlock
                         {
                             Text = "Coverage: " + st.Coverage.CoverageLabel,
-                            FontSize = 10,
+                            FontSize = 10.5,
                             FontWeight = FontWeights.SemiBold,
                             Foreground = BrSubText,
-                            Margin = new Thickness(0, 0, 0, 3)
+                            Margin = new Thickness(0, 0, 0, 4)
                         });
                     }
-                    foreach (var chk in st.Checks)
+                    // Show compact key-value details ONLY for actionable, acknowledged, or unknown checks (never dump routine boilerplate)
+                    var notable = st.Checks.Where(c => c.Outcome != CheckOutcome.Passed || c.IsAcknowledgedExpected || !string.IsNullOrEmpty(c.ExperimentOutcomeNote)).ToList();
+                    foreach (var chk in notable)
                     {
+                        string kvLine = chk.Title + ": " + (!string.IsNullOrEmpty(chk.MetricBadge) ? chk.MetricBadge : chk.Outcome.ToString());
+                        if (!string.IsNullOrEmpty(chk.DecisionReason)) kvLine += " · " + chk.DecisionReason;
                         techPanel.Children.Add(new TextBlock
                         {
-                            Text = string.Format("[{0}] {1} — {2}", chk.Outcome, chk.Title, chk.TechnicalEvidence),
-                            FontSize = 10,
+                            Text = kvLine,
+                            FontSize = 10.5,
                             Foreground = BrMuted,
-                            TextWrapping = TextWrapping.Wrap,
-                            Margin = new Thickness(0, 2, 0, 2)
-                        });
-                    }
-                    foreach (var x in st.CrossComponentInputs)
-                    {
-                        techPanel.Children.Add(new TextBlock
-                        {
-                            Text = "Cross-system: " + x,
-                            FontSize = 10,
-                            Foreground = BrWarn,
                             TextWrapping = TextWrapping.Wrap,
                             Margin = new Thickness(0, 2, 0, 2)
                         });
@@ -1308,12 +1393,59 @@ namespace Eve.Ui
                     {
                         techPanel.Children.Add(new TextBlock
                         {
-                            Text = "Unknown: " + u,
+                            Text = "Limitation: " + u,
                             FontSize = 10,
                             Foreground = BrMuted,
                             TextWrapping = TextWrapping.Wrap,
                             Margin = new Thickness(0, 2, 0, 2)
                         });
+                    }
+
+                    // Level 3: Raw diagnostics (collapsed separately) + Copy diagnostics
+                    bool showRaw = _expandedRawDiagnostics.Contains(stageNum);
+                    var rawRow = new DockPanel { Margin = new Thickness(0, 5, 0, 0) };
+                    var copyBtn = MakeLinkBtn("Copy diagnostics", () =>
+                    {
+                        try
+                        {
+                            var sb = new System.Text.StringBuilder();
+                            sb.AppendLine("EVE Stage " + st.StageNumber + " (" + st.Name + ") — " + st.Status);
+                            if (st.Coverage != null) sb.AppendLine("Coverage: " + st.Coverage.CoverageLabel);
+                            foreach (var c in st.Checks)
+                                sb.AppendLine(string.Format("[{0}] {1} ({2}) | {3} | {4}", c.Outcome, c.CheckId, c.MetricBadge, c.TechnicalEvidence, c.DecisionReason));
+                            Clipboard.SetText(sb.ToString());
+                            _subtext.Text = "Diagnostics copied to clipboard.";
+                        }
+                        catch { }
+                    });
+                    DockPanel.SetDock(copyBtn, Dock.Right);
+                    rawRow.Children.Add(copyBtn);
+                    var rawToggle = MakeLinkBtn(showRaw ? "Hide raw diagnostics" : "Raw diagnostics", () =>
+                    {
+                        if (_expandedRawDiagnostics.Contains(stageNum)) _expandedRawDiagnostics.Remove(stageNum);
+                        else _expandedRawDiagnostics.Add(stageNum);
+                        RenderReport(_lastReport);
+                        UpdateLayout();
+                        if (!_poppedOut) PositionAboveTray();
+                    });
+                    rawRow.Children.Add(rawToggle);
+                    techPanel.Children.Add(rawRow);
+
+                    if (showRaw)
+                    {
+                        var rawBox = new StackPanel { Margin = new Thickness(8, 4, 0, 2) };
+                        foreach (var chk in st.Checks)
+                        {
+                            rawBox.Children.Add(new TextBlock
+                            {
+                                Text = string.Format("[{0}] {1} — {2}", chk.Outcome, chk.CheckId, chk.TechnicalEvidence),
+                                FontSize = 9.5,
+                                Foreground = BrMuted,
+                                TextWrapping = TextWrapping.Wrap,
+                                Margin = new Thickness(0, 1.5, 0, 1.5)
+                            });
+                        }
+                        techPanel.Children.Add(rawBox);
                     }
                     expPanel.Children.Add(techPanel);
                 }

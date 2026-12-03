@@ -224,6 +224,16 @@ namespace Eve.Core
                 DryRun = dryRun
             };
 
+            // Enforce freshness: never authorize live mutations from stale configuration evidence (> 5 minutes old).
+            if (report.Model != null && report.Model.Capabilities != null && report.Model.Capabilities.Freshness != null &&
+                !report.Model.Capabilities.Freshness.IsConfigurationFresh(now, 300))
+            {
+                foreach (string id in (requestedRuleIds ?? Enumerable.Empty<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.OrdinalIgnoreCase))
+                    Reject(manifest, id, "Configuration evidence is stale (>5 minutes old); re-scan before applying changes.");
+                Sign(manifest);
+                return manifest;
+            }
+
             var evalById = report.Evaluations.ToDictionary(e => e.Meta.Id, StringComparer.OrdinalIgnoreCase);
             var distinct = new List<string>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

@@ -174,6 +174,9 @@ namespace Eve.Core
         public double? GpuSharedUsedMB = null;
         public int? NvidiaDrsPowerMode = null; // 0=Adaptive, 1=PreferMaxPerf, 5=OptimalPower
         public string DriverBranch = "";
+        public string DeviceUuid = "";         // Stable NVML/adapter UUID for multi-GPU binding (stripped on export)
+        public string PciBusId = "";           // Stable PCIe bus identifier
+        public string PnpDeviceId = "";        // Windows PnP PCI device ID
         public List<GpuProcessActivity> ActiveGpuProcesses = new List<GpuProcessActivity>();
     }
 
@@ -274,9 +277,28 @@ namespace Eve.Core
         public bool IsElevated = false;
     }
 
+    // Explicit evidence freshness tracking across 5 lifetime categories.
+    // ConfigurationState is NEVER cached across scans or authorizations.
+    public class EvidenceFreshness
+    {
+        public DateTime? StaticTopologyCapturedAtUtc;
+        public DateTime? SemiStaticDriverCapturedAtUtc;
+        public DateTime? ConfigurationCapturedAtUtc;
+        public DateTime? DynamicTelemetryCapturedAtUtc;
+        public bool StaticTopologyFromCache = false;
+        public bool TelemetryFromCache = false;
+
+        public bool IsConfigurationFresh(DateTime nowUtc, int maxAgeSeconds = 120)
+        {
+            if (!ConfigurationCapturedAtUtc.HasValue) return true;
+            return (nowUtc - ConfigurationCapturedAtUtc.Value).TotalSeconds <= maxAgeSeconds;
+        }
+    }
+
     public class SystemCapabilities
     {
         public DateTime CapturedAt = DateTime.UtcNow;
+        public EvidenceFreshness Freshness = new EvidenceFreshness();
         public string MachineFingerprint = "";
         public FormFactor FormFactor = FormFactor.Unknown;
         public bool OnBatteryPower = false;
@@ -373,6 +395,11 @@ namespace Eve.Core
         public bool SupportsExperiment = false;
         public string ExperimentProposalText = "";
         public string ExperimentOutcomeNote = "";
+        public ExceptionKind? UserExceptionKind = null;
+        public bool SupportsMarkExpected = false;
+        public bool SupportsDismiss = false;
+        public bool IsAcknowledgedExpected = false;
+        public bool IsDismissedByUser = false;
     }
 
     public enum InvestigationOutcomeKind
@@ -634,13 +661,23 @@ namespace Eve.Core
         public List<string> ExcludedRuleIds = new List<string>();
     }
 
+    public enum ExceptionKind
+    {
+        IgnoredRecommendation,
+        DismissedObservation,
+        ExpectedBehavior
+    }
+
     public class IgnoredPreference
     {
         public string RuleId = "";
-        public string SubItemId = "";     // Empty for rule-level ignore; app/item ID for compound sub-item ignore
+        public string SubItemId = "";     // Empty for rule-level exception; app/item ID for compound sub-item
         public string Label = "";
+        public ExceptionKind Kind = ExceptionKind.IgnoredRecommendation;
         public DateTime IgnoredAtUtc = DateTime.UtcNow;
-        public string ContextSnapshot = ""; // Captures baseline condition (e.g. "ram_ok") to detect material changes
+        public string ContextSnapshot = ""; // Captures baseline condition (e.g. "ram_ok", "gpu_expected") to detect material changes
+        public double BaselinePowerW = 0;   // Baseline GPU power when workload was marked expected
+        public string ContextDetail = "";   // Concise explanation of acknowledged intent
     }
 
     public class ExperimentTelemetrySnapshot
@@ -649,6 +686,7 @@ namespace Eve.Core
         public string HardwareFingerprint = "";
         public string DriverVersion = "";
         public string PState = "Unknown";
+        public bool HasPowerTelemetry = false;
         public double AvgPowerW;
         public double AvgUtilPct;
         public double AvgClockMHz;
@@ -676,7 +714,11 @@ namespace Eve.Core
         public WorkloadCaptureSession FollowUpWorkload;
         public ExperimentTelemetrySnapshot BaselineTelemetry;
         public ExperimentTelemetrySnapshot FollowUpTelemetry;
-        public string Status = "Planned"; // Planned | AppliedPendingFollowUp | Kept | RestoredRegression | RestoredInconclusive | RestoredQualityDisruption | Invalidated
+        // Distinct outcomes: Kept | RestoredRegression | RestoredInconclusive | RestoredQualityDisruption |
+        //                    RestorationCanceled | RestorationIncomplete | RecoveryRequired |
+        //                    NeverApplied | InterventionStillRunning | Invalidated
+        public string Status = "Planned";
+        public string RecoveryState = "";     // "" | VerifiedRestored | RestorationCanceled | RestorationIncomplete | RecoveryRequired
         public VerificationOutcome Verdict = VerificationOutcome.NotRun;
         public bool Attributable = false;
         public string OutcomeSummary = "";

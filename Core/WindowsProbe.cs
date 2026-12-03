@@ -16,6 +16,9 @@ namespace Eve.Core
 
         readonly object _staticLock = new object();
         bool _hasStaticCache = false;
+        DateTime _staticCapturedAtUtc;
+        DateTime _semiStaticCapturedAtUtc;
+        int _cachedScreenCount = -1;
         CpuInfo _cachedCpu;
         int _cachedRamSpeedMHz;
         List<GpuInfo> _cachedGpus;
@@ -25,7 +28,8 @@ namespace Eve.Core
 
         public void InvalidateStaticCache()
         {
-            lock (_staticLock) _hasStaticCache = false;
+            lock (_staticLock) { _hasStaticCache = false; _cachedScreenCount = -1; }
+            NvmlNative.InvalidateCache();
         }
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
         struct DEVMODE
@@ -118,26 +122,6 @@ namespace Eve.Core
             catch { return null; }
         }
 
-        static string RunHidden(string exe, string args, int timeoutMs = 2500)
-        {
-            try
-            {
-                var psi = new ProcessStartInfo(exe, args)
-                {
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    CreateNoWindow = true
-                };
-                using (var p = Process.Start(psi))
-                {
-                    string o = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(timeoutMs);
-                    return o.Trim();
-                }
-            }
-            catch { return ""; }
-        }
-
         static bool IsElevatedProcess()
         {
             try
@@ -225,11 +209,18 @@ namespace Eve.Core
             catch { }
 
             // CPU, RAM speed, static GPU list, & static Storage partition/TRIM mapping (cached once per probe instance)
+            // Automatically invalidated when display topology count changes or InvalidateStaticCache() is called.
+            int curScreenCount = 0;
+            try { curScreenCount = System.Windows.Forms.Screen.AllScreens.Length; } catch { }
             Dictionary<string, int> letterToDisk;
             Dictionary<int, Tuple<string, string, string>> diskStatic;
             Dictionary<int, bool?> trimCache;
+            bool staticFromCache = false;
             lock (_staticLock)
             {
+                if (_hasStaticCache && _cachedScreenCount >= 0 && curScreenCount > 0 && curScreenCount != _cachedScreenCount)
+                    _hasStaticCache = false;
+
                 if (!_hasStaticCache)
                 {
                     var cpuTmp = new CpuInfo();
@@ -280,7 +271,7 @@ namespace Eve.Core
                         {
                             try
                             {
-                                using (var s = new ManagementObjectSearcher("SELECT Name, DriverVersion, AdapterCompatibility FROM Win32_VideoController"))
+                                using (var s = new ManagementObjectSearcher("SELECT Name, DriverVersion, AdapterCompatibility, PNPDeviceID FROM Win32_VideoController"))
                                 foreach (ManagementObject o in s.Get())
                                 {
                                     string name = (o["Name"] ?? "Unknown").ToString().Trim();
@@ -294,6 +285,7 @@ namespace Eve.Core
                                         Name = name,
                                         Vendor = vendor,
                                         DriverVersion = (o["DriverVersion"] ?? "Unknown").ToString(),
+                                        PnpDeviceId = (o["PNPDeviceID"] ?? "").ToString(),
                                         IsIntegrated = isIgpu,
                                         MsiCustomAffinity = vendor == "NVIDIA" ? CheckActiveGpuMsiCore("VEN_10DE") : (vendor == "AMD" ? CheckActiveGpuMsiCore("VEN_1002") : null)
                                     });
@@ -340,7 +332,14 @@ namespace Eve.Core
                     _cachedLetterToDisk = l2dTmp;
                     _cachedDiskStatic = dStatTmp;
                     _cachedTrim = trimTmp;
+                    _cachedScreenCount = curScreenCount;
+                    _staticCapturedAtUtc = DateTime.UtcNow;
+                    _semiStaticCapturedAtUtc = _staticCapturedAtUtc;
                     _hasStaticCache = true;
+                }
+                else
+                {
+                    staticFromCache = true;
                 }
 
                 cap.Cpu = new CpuInfo
@@ -351,10 +350,13 @@ namespace Eve.Core
                 };
                 cap.RamSpeedMHz = _cachedRamSpeedMHz;
                 foreach (var g in _cachedGpus)
-                    cap.Gpus.Add(new GpuInfo { Name = g.Name, Vendor = g.Vendor, DriverVersion = g.DriverVersion, IsIntegrated = g.IsIntegrated, MsiCustomAffinity = g.MsiCustomAffinity });
+                    cap.Gpus.Add(new GpuInfo { Name = g.Name, Vendor = g.Vendor, DriverVersion = g.DriverVersion, PnpDeviceId = g.PnpDeviceId, IsIntegrated = g.IsIntegrated, MsiCustomAffinity = g.MsiCustomAffinity });
                 letterToDisk = _cachedLetterToDisk;
                 diskStatic = _cachedDiskStatic;
                 trimCache = _cachedTrim;
+                cap.Freshness.StaticTopologyCapturedAtUtc = _staticCapturedAtUtc;
+                cap.Freshness.SemiStaticDriverCapturedAtUtc = _semiStaticCapturedAtUtc;
+                cap.Freshness.StaticTopologyFromCache = staticFromCache;
             }
 
             // Collect live sensors, storage health, & Windows service telemetry concurrently (overlapping PDH wait with WMI!)
@@ -620,6 +622,9 @@ namespace Eve.Core
             // OBS Studio configuration inspection (read-only, never reads stream keys or personal paths)
             InspectObsConfig(cap.ObsConfig);
 
+            cap.Freshness.ConfigurationCapturedAtUtc = FixCompiler.UtcNow();
+            cap.Freshness.DynamicTelemetryCapturedAtUtc = DateTime.UtcNow;
+            cap.Freshness.TelemetryFromCache = false;
             var pg = cap.PrimaryGpu;
             cap.MachineFingerprint = string.Format("{0}|{1}|{2}|{3:0}GB|b{4}|{5}|{6}disp",
                 cap.Cpu.Name, pg != null ? pg.Name : "NoGPU", pg != null ? pg.DriverVersion : "",
