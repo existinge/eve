@@ -228,11 +228,15 @@ namespace Eve.Cli
                     if (upd.UpdateAvailable) Console.WriteLine("  Release: " + upd.ReleaseUrl);
                     return 0;
                 }
+                case "--version":
+                case "version":
+                    Console.WriteLine("EVE " + EveUpdater.GetCurrentVersionString());
+                    return 0;
                 case "benchmark":
                 {
-                    int runs = 5;
+                    int runs = 15;
                     if (args.Length > 1) int.TryParse(args[1], out runs);
-                    runs = Math.Max(3, Math.Min(25, runs));
+                    runs = Math.Max(5, Math.Min(50, runs));
                     RunBenchmarks(runs);
                     return 0;
                 }
@@ -323,6 +327,13 @@ namespace Eve.Cli
             return lo == hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
         }
 
+        static double StdDev(System.Collections.Generic.List<double> vals)
+        {
+            if (vals.Count < 2) return 0;
+            double mean = vals.Average();
+            return Math.Sqrt(vals.Sum(v => (v - mean) * (v - mean)) / (vals.Count - 1));
+        }
+
         static void RunBenchmarks(int runs)
         {
             var proc = System.Diagnostics.Process.GetCurrentProcess();
@@ -330,9 +341,21 @@ namespace Eve.Cli
             var mut = new ReadOnlySimulationMutator();
             var eng = new TrueTunerEngine(probe, mut);
 
+            // 0. Process startup latency (5 spawns of eve-cli --version)
+            var startupMs = new System.Collections.Generic.List<double>();
+            string selfExe = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            var sw = new System.Diagnostics.Stopwatch();
+            for (int i = 0; i < 5; i++)
+            {
+                sw.Restart();
+                var psi = new System.Diagnostics.ProcessStartInfo(selfExe, "--version") { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
+                using (var p = System.Diagnostics.Process.Start(psi)) { p.StandardOutput.ReadToEnd(); p.WaitForExit(3000); }
+                startupMs.Add(sw.Elapsed.TotalMilliseconds);
+            }
+
             // 1. Cold hardware discovery (invalidated static cache + fresh NVML/PDH)
             probe.InvalidateStaticCache();
-            var sw = System.Diagnostics.Stopwatch.StartNew();
+            sw.Restart();
             var coldCap = probe.Discover();
             double coldMs = sw.Elapsed.TotalMilliseconds;
 
@@ -357,26 +380,27 @@ namespace Eve.Cli
             double cpuDeltaMs = (proc.TotalProcessorTime - cpuBefore).TotalMilliseconds;
             long gcAfter = GC.GetTotalMemory(false);
 
-            // 3. Pure engine computation (in-memory SnapshotReplayProbe, 50 runs)
+            // 3. Pure engine computation (in-memory SnapshotReplayProbe, 100 runs)
             var simEng = new TrueTunerEngine(new SnapshotReplayProbe(coldCap), mut);
             var pureComp = new System.Collections.Generic.List<double>();
-            for (int i = 0; i < 50; i++)
+            for (int i = 0; i < 100; i++)
             {
                 sw.Restart();
                 simEng.ScanAndPlan(null, OperationMode.ComprehensiveTriage);
                 pureComp.Add(sw.Elapsed.TotalMilliseconds);
             }
 
-            warmDisc.Sort(); fullRecon.Sort(); ttfResult.Sort(); pureComp.Sort();
+            startupMs.Sort(); warmDisc.Sort(); fullRecon.Sort(); ttfResult.Sort(); pureComp.Sort();
             proc.Refresh();
-            Console.WriteLine(string.Format("EVE AXIOM BENCHMARK ({0} live runs, 50 pure-engine runs)", runs));
+            Console.WriteLine(string.Format("EVE PROVING BENCHMARK ({0} live runs, 100 pure-engine runs, 5 startup spawns)", runs));
             Console.WriteLine(string.Format("  Host: {0} | {1} | Sensors: {2}", coldCap.Cpu.Name, coldCap.PrimaryGpu != null ? coldCap.PrimaryGpu.Name : "No GPU", coldCap.Sensors.Count));
-            Console.WriteLine(string.Format("  Cold hardware discovery      : {0:0.0} ms (1 cold run, static cache invalidated)", coldMs));
-            Console.WriteLine(string.Format("  Warm live discovery          : median {0:0.0} ms | P95 {1:0.0} ms | min {2:0.0} ms | max {3:0.0} ms", Percentile(warmDisc, 0.50), Percentile(warmDisc, 0.95), warmDisc[0], warmDisc[warmDisc.Count - 1]));
-            Console.WriteLine(string.Format("  Time to first stage result   : median {0:0.0} ms | P95 {1:0.0} ms", Percentile(ttfResult, 0.50), Percentile(ttfResult, 0.95)));
-            Console.WriteLine(string.Format("  Full scan + reconciliation   : median {0:0.0} ms | P95 {1:0.0} ms", Percentile(fullRecon, 0.50), Percentile(fullRecon, 0.95)));
-            Console.WriteLine(string.Format("  Pure engine compute (in-mem) : median {0:0.00} ms | P95 {1:0.00} ms", Percentile(pureComp, 0.50), Percentile(pureComp, 0.95)));
-            Console.WriteLine(string.Format("  Process resources            : CPU {0:0.0} ms over {1} live cycles | Private {2:0.0} MB | Managed delta {3:+0.00;-0.00;0.00} MB | Handles {4}",
+            Console.WriteLine(string.Format("  Process startup (--version)  : median {0:0.0} ms | P95 {1:0.0} ms | max {2:0.0} ms", Percentile(startupMs, 0.50), Percentile(startupMs, 0.95), startupMs[startupMs.Count - 1]));
+            Console.WriteLine(string.Format("  Cold hardware discovery      : {0:0.0} ms (static cache invalidated)", coldMs));
+            Console.WriteLine(string.Format("  Warm live discovery          : median {0:0.0} ms | P95 {1:0.0} ms | P99 {2:0.0} ms | SD {3:0.0} ms | [{4:0.0}..{5:0.0}]", Percentile(warmDisc, 0.50), Percentile(warmDisc, 0.95), Percentile(warmDisc, 0.99), StdDev(warmDisc), warmDisc[0], warmDisc[warmDisc.Count - 1]));
+            Console.WriteLine(string.Format("  Time to first stage result   : median {0:0.0} ms | P95 {1:0.0} ms | P99 {2:0.0} ms", Percentile(ttfResult, 0.50), Percentile(ttfResult, 0.95), Percentile(ttfResult, 0.99)));
+            Console.WriteLine(string.Format("  Full scan + reconciliation   : median {0:0.0} ms | P95 {1:0.0} ms | P99 {2:0.0} ms | SD {3:0.0} ms", Percentile(fullRecon, 0.50), Percentile(fullRecon, 0.95), Percentile(fullRecon, 0.99), StdDev(fullRecon)));
+            Console.WriteLine(string.Format("  Pure engine compute (in-mem) : median {0:0.00} ms | P95 {1:0.00} ms | P99 {2:0.00} ms | SD {3:0.00} ms", Percentile(pureComp, 0.50), Percentile(pureComp, 0.95), Percentile(pureComp, 0.99), StdDev(pureComp)));
+            Console.WriteLine(string.Format("  Process resources            : CPU {0:0.0} ms over {1} live cycles | Private {2:0.0} MB | Managed delta {3:+0.00;-0.00;0.00} MB | Handles {4} | Live subprocess spawns: 0 (native NVML)",
                 cpuDeltaMs, runs * 2, proc.PrivateMemorySize64 / 1048576.0, (gcAfter - gcBefore) / 1048576.0, proc.HandleCount));
         }
 

@@ -49,13 +49,14 @@ namespace Eve.Core
             if (before == null || after == null || !before.HasPowerTelemetry || !after.HasPowerTelemetry)
             { isIncomparable = true; reason = "GPU power telemetry unavailable before or after adjustment."; return false; }
             double utilDrift = Math.Abs(after.AvgUtilPct - before.AvgUtilPct);
-            if (utilDrift > MaxEfficiencyUtilDriftPct)
-            { isIncomparable = true; reason = string.Format("Background GPU load shifted by {0:0}% during testing.", utilDrift); return false; }
+            double maxAllowedDrift = before.AvgUtilPct < 20.0 ? 10.0 : MaxEfficiencyUtilDriftPct;
+            if (utilDrift > maxAllowedDrift)
+            { isIncomparable = true; reason = string.Format("Background GPU load shifted by {0:0}% during testing (limit {1:0}%).", utilDrift, maxAllowedDrift); return false; }
             double powerDeltaW = Math.Round(after.AvgPowerW - before.AvgPowerW, 1);
-            if (powerDeltaW >= MinEfficiencyPowerReductionW || after.AvgTempC > before.AvgTempC + MaxEfficiencyTempIncreaseC)
+            double scaledMinDeltaW = Math.Max(2.0, Math.Min(8.0, before.AvgPowerW * MinEfficiencyPowerReductionRatio));
+            if (powerDeltaW >= scaledMinDeltaW || after.AvgTempC > before.AvgTempC + MaxEfficiencyTempIncreaseC)
             { isRegression = true; reason = string.Format("Power ({0:0.0} -> {1:0.0} W) or temperature ({2:0.0} -> {3:0.0} C) regressed.", before.AvgPowerW, after.AvgPowerW, before.AvgTempC, after.AvgTempC); return false; }
-            bool improved = powerDeltaW <= -MinEfficiencyPowerReductionW ||
-                            (before.AvgPowerW > 0 && (-powerDeltaW / before.AvgPowerW) >= MinEfficiencyPowerReductionRatio);
+            bool improved = powerDeltaW <= -scaledMinDeltaW;
             if (!improved)
             { reason = "No meaningful efficiency difference observed."; return false; }
             reason = string.Format("Measured lower power draw ({0:0.0} W -> {1:0.0} W) at comparable load ({2:0}%).", before.AvgPowerW, after.AvgPowerW, after.AvgUtilPct);

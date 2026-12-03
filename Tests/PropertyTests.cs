@@ -556,6 +556,43 @@ namespace Eve.Tests
                 assert(initInvestigate && quietAndHonest && reevalOnDup && reevalOnHeavyObs && blockCritical1 && blockCritical2 && restoredOk,
                     "P14. Contextual exceptions (Expected/Dismiss/Ignore) persist, tolerate normal drift, reevaluate on regressions, & block critical hiding",
                     string.Format("init={0} quiet={1} dup={2} heavy={3} crit={4}/{5} rest={6}", initInvestigate, quietAndHonest, reevalOnDup, reevalOnHeavyObs, blockCritical1, blockCritical2, restoredOk));
+
+                // P15. PROVING refinements: reject ambiguous dual-identical NVIDIA binding, TDP-scaled exception surge & idle-strict efficiency drift
+                var ambigGpus = new List<GpuInfo>
+                {
+                    new GpuInfo { Name = "NVIDIA GeForce RTX 4090", Vendor = "NVIDIA" },
+                    new GpuInfo { Name = "NVIDIA GeForce RTX 4090", Vendor = "NVIDIA" }
+                };
+                var ambigSamples = new List<NvmlAdapterSample>
+                {
+                    new NvmlAdapterSample { Index = 0, Uuid = "GPU-A", Name = "NVIDIA GeForce RTX 4090", TempC = 72, PowerDrawW = 300 },
+                    new NvmlAdapterSample { Index = 1, Uuid = "GPU-B", Name = "NVIDIA GeForce RTX 4090", TempC = 44, PowerDrawW = 28 }
+                };
+                int ambigBound = NvidiaSmiSensorProvider.BindNvmlSamplesToAdapters(ambigGpus, ambigSamples);
+
+                // TDP-scaled surge: +22W triggers on 60W laptop (limit=18W) but NOT on 450W desktop (limit=60W)
+                var lapCap = new SystemCapabilities { Gpus = new List<GpuInfo> { new GpuInfo { Name = "RTX 4060 Laptop", Vendor = "NVIDIA", PowerLimitW = 60, PowerDrawW = 22, UtilPct = 10 } }, Os = new OsInfo { BuildNumber = 22631 } };
+                var lapEng = new TrueTunerEngine(new MockProbe { Cap = lapCap }, new MockMutator(), Path.Combine(testRoot, "p15_lap.json"));
+                lapEng.MarkBehaviorAsExpected("gfx.unnecessary_activity", "", "GPU", lapCap);
+                lapCap.Gpus[0].PowerDrawW = 44.0; // +22W > 18W laptop threshold -> reevaluate!
+                bool lapReeval = lapEng.ScanAndPlan().Model.Stages.First(s => s.StageNumber == 3).Checks.First(c => c.CheckId == "gfx.unnecessary_activity").IsInvestigation;
+
+                var dskCap = new SystemCapabilities { Gpus = new List<GpuInfo> { new GpuInfo { Name = "RTX 4090", Vendor = "NVIDIA", PowerLimitW = 450, PowerDrawW = 65, UtilPct = 10 } }, Os = new OsInfo { BuildNumber = 22631 } };
+                var dskEng = new TrueTunerEngine(new MockProbe { Cap = dskCap }, new MockMutator(), Path.Combine(testRoot, "p15_dsk.json"));
+                dskEng.MarkBehaviorAsExpected("gfx.unnecessary_activity", "", "GPU", dskCap);
+                dskCap.Gpus[0].PowerDrawW = 87.0; // +22W < 60W desktop threshold -> stay acknowledged!
+                bool dskStaysQuiet = dskEng.ScanAndPlan().Model.Stages.First(s => s.StageNumber == 3).Checks.First(c => c.CheckId == "gfx.unnecessary_activity").IsAcknowledgedExpected;
+
+                // Idle-strict efficiency util drift: 12% drift at 5% idle load must be rejected as Incomparable
+                string drReason; bool drReg, drInc;
+                bool idleDriftRejected = !ExperimentRetentionPolicy.ShouldRetainEfficiency(
+                    new ExperimentTelemetrySnapshot { HasPowerTelemetry = true, AvgPowerW = 50, AvgUtilPct = 5, AvgTempC = 45 },
+                    new ExperimentTelemetrySnapshot { HasPowerTelemetry = true, AvgPowerW = 35, AvgUtilPct = 17, AvgTempC = 45 },
+                    true, out drReason, out drReg, out drInc) && drInc;
+
+                assert(ambigBound == 0 && !ambigGpus[0].TempC.HasValue && lapReeval && dskStaysQuiet && idleDriftRejected,
+                    "P15. Rejects ambiguous dual-identical GPU binding, scales exception surge by TDP, & tightens idle load-drift guard",
+                    string.Format("ambig={0} lap={1} dsk={2} drift={3}", ambigBound, lapReeval, dskStaysQuiet, idleDriftRejected));
             }
             finally
             {

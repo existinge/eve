@@ -845,8 +845,11 @@ namespace Eve.Core
                     return true;
                 if (pg != null && pg.ActiveGpuProcesses.Any(p => p.ProcessName.Equals("obs64", StringComparison.OrdinalIgnoreCase) && p.Util3DPct >= 15.0))
                     return true;
-                // Reevaluate if GPU power surges well beyond acknowledged baseline (+45W above baseline, tolerating ordinary fluctuations)
-                if (pg != null && pg.PowerDrawW.HasValue && pref.BaselinePowerW > 0 && pg.PowerDrawW.Value > pref.BaselinePowerW + 45.0)
+                // Reevaluate if GPU power surges well beyond acknowledged baseline (scaled to hardware TDP rather than fixed universal watts)
+                double surgeLimitW = (pg != null && pg.PowerLimitW.HasValue && pg.PowerLimitW.Value > 0)
+                    ? Math.Max(18.0, Math.Min(60.0, pg.PowerLimitW.Value * 0.15))
+                    : 35.0;
+                if (pg != null && pg.PowerDrawW.HasValue && pref.BaselinePowerW > 0 && pg.PowerDrawW.Value > pref.BaselinePowerW + surgeLimitW)
                     return true;
             }
             return false;

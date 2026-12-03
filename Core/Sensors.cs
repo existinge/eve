@@ -431,23 +431,26 @@ namespace Eve.Core
                 if (m != null) { ApplyNvmlSample(g, m); assignedGpus.Add(g); assignedSamples.Add(m); bound++; }
             }
 
-            // 3. Normalized NVIDIA adapter Name match (supports multi-GPU mixed models without assuming index 0)
+            // 3. Unambiguous normalized NVIDIA adapter Name match ONLY (rejects identical multi-GPU models lacking UUID/BusId!)
             foreach (var g in nvGpus)
             {
                 if (assignedGpus.Contains(g) || string.IsNullOrWhiteSpace(g.Name)) continue;
                 string gNorm = NormalizeGpuName(g.Name);
-                var m = samples.FirstOrDefault(s => !assignedSamples.Contains(s) && !string.IsNullOrWhiteSpace(s.Name) &&
-                    (NormalizeGpuName(s.Name) == gNorm || gNorm.Contains(NormalizeGpuName(s.Name)) || NormalizeGpuName(s.Name).Contains(gNorm)));
-                if (m != null) { ApplyNvmlSample(g, m); assignedGpus.Add(g); assignedSamples.Add(m); bound++; }
+                int matchingGpuCount = nvGpus.Count(x => !assignedGpus.Contains(x) && NormalizeGpuName(x.Name) == gNorm);
+                var matchingSamples = samples.Where(s => !assignedSamples.Contains(s) && !string.IsNullOrWhiteSpace(s.Name) &&
+                    (NormalizeGpuName(s.Name) == gNorm || gNorm.Contains(NormalizeGpuName(s.Name)) || NormalizeGpuName(s.Name).Contains(gNorm))).ToList();
+                if (matchingGpuCount == 1 && matchingSamples.Count == 1)
+                {
+                    var m = matchingSamples[0];
+                    ApplyNvmlSample(g, m); assignedGpus.Add(g); assignedSamples.Add(m); bound++;
+                }
             }
 
-            // 4. Deterministic fallback among remaining unmatched NVIDIA adapters ONLY (never binds to AMD/Intel)
-            foreach (var g in nvGpus)
+            // 4. Single-NVIDIA-adapter unambiguous fallback ONLY (never guesses index order on multi-NVIDIA systems!)
+            if (nvGpus.Count == 1 && samples.Count == 1 && !assignedGpus.Contains(nvGpus[0]) && !assignedSamples.Contains(samples[0]))
             {
-                if (assignedGpus.Contains(g)) continue;
-                var m = samples.FirstOrDefault(s => !assignedSamples.Contains(s));
-                if (m == null) break;
-                ApplyNvmlSample(g, m); assignedGpus.Add(g); assignedSamples.Add(m); bound++;
+                ApplyNvmlSample(nvGpus[0], samples[0]);
+                bound++;
             }
             return bound;
         }
