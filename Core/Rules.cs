@@ -32,6 +32,12 @@ namespace Eve.Core
                 new FullscreenOptimizationsRule(),
                 new MpoRestorationRule(),
                 new NvidiaPowerPolicyRule(),
+                new NvidiaShaderCacheRule(),
+                new NvidiaLowLatencyRule(),
+                new CpuCoreParkingAcRule(),
+                new BrowserBackgroundDebloatRule(),
+                new RedundantOverlaysRule(),
+                new EthernetPowerSavingRule(),
                 new DirectXFlipModelRule(),
                 new WindowedGameOptimizationsRule(),
                 new HybridGpuRoutingRule()
@@ -2114,6 +2120,554 @@ namespace Eve.Core
             var g = after != null ? after.PrimaryGpu : null;
             if (g == null || !g.NvidiaDrsPowerMode.HasValue) return VerificationOutcome.InsufficientEvidence;
             return g.NvidiaDrsPowerMode.Value != 1 ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
+        }
+    }
+
+    // STAGE 3: NVIDIA Global Shader Cache Size (NVAPI DRS 0x10834FEE)
+    // Prevents DX12/Vulkan shader cache eviction stutter when driver default (~4 GB) fills across modern games.
+    public class NvidiaShaderCacheRule : IOptimizationRule
+    {
+        public RuleMetadata Meta { get; private set; }
+        public NvidiaShaderCacheRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "gfx.nvidia_shader_cache_size",
+                StageNumber = 3,
+                Domain = "Graphics & Displays",
+                OutcomeGroup = "Smoother frame delivery",
+                Title = "Expand NVIDIA shader cache size to 10 GB",
+                VerifiedConditionTitle = "NVIDIA shader cache has headroom against eviction stutter",
+                Summary = "Your NVIDIA global shader cache is below 10 GB (or driver default). Expanding it to 10 GB reduces shader recompilation stutters across modern DX12/Vulkan games while keeping disk usage bounded.",
+                WhyItMatters = "When a 4 GB driver shader cache fills up across multiple games, older compiled shaders are evicted and must be recompiled mid-frame, causing sharp frame-time spikes.",
+                TechnicalDetail = "Uses documented NVAPI DRS BaseProfile setting 0x10834FEE (0 -> 10240 MB) when system drive has >= 25 GB free. Fully reversible via write-ahead journal.",
+                ExpectedBenefit = "Fewer shader-compilation stutters across multi-game libraries without unbounded disk growth.",
+                Tradeoff = "Uses up to 10 GB of disk space for cached shaders; reversible via Undo.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 36,
+                RequiresAdmin = false,
+                RequiresRestart = false
+            };
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            var g = model.Capabilities != null ? model.Capabilities.PrimaryGpu : null;
+            if (g == null || !string.Equals(g.Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase) || !g.NvidiaShaderCacheMB.HasValue)
+            {
+                reason = "NVIDIA NVAPI shader cache setting unavailable.";
+                return false;
+            }
+            var sysDrive = model.Capabilities.Drives.FirstOrDefault(d => string.Equals(d.DriveLetter, "C", StringComparison.OrdinalIgnoreCase))
+                           ?? model.Capabilities.Drives.FirstOrDefault();
+            if (sysDrive != null && sysDrive.FreeGB > 0 && sysDrive.FreeGB < 25.0)
+            {
+                reason = "Skipped shader cache expansion because system drive has less than 25 GB free.";
+                return false;
+            }
+            reason = "NVIDIA GPU with sufficient system drive headroom.";
+            return true;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            uint? cur = app ? model.Capabilities.PrimaryGpu.NvidiaShaderCacheMB : null;
+            bool sufficient = !cur.HasValue || cur.Value == 0xFFFFFFFFu || cur.Value >= 10240u;
+            string label = !cur.HasValue ? "Unknown" : (cur.Value == 0xFFFFFFFFu ? "Unlimited" : (cur.Value == 0 ? "Driver Default (~4 GB)" : ((cur.Value / 1024) + " GB")));
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = sufficient,
+                CheckOutcome = !app ? CheckOutcome.Passed : (sufficient ? CheckOutcome.Passed : CheckOutcome.FixAvailable),
+                MetricBadge = sufficient ? label : ("Cache: " + label),
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = app ? ("NVAPI BaseProfile Shader Cache: " + label) : "NVAPI DRS not present",
+                PlannedActionSummary = sufficient ? "Shader cache size already provides headroom" : "Set NVIDIA global shader cache to 10 GB (0x10834FEE = 10240)"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            var drs = mutator as INvidiaDrsMutator;
+            if (drs == null) { res.Success = false; res.Message = "NVAPI DRS mutator unavailable."; return res; }
+            string err;
+            bool ok = drs.SetGlobalSetting(NvidiaDrsApi.SHADER_CACHE_SIZE_ID, 10240u, dryRun, out err);
+            res.Success = ok;
+            res.Message = ok ? (dryRun ? "[Dry-Run] Would set NVIDIA global shader cache size to 10 GB." : "Set NVIDIA global shader cache size to 10 GB (reversible via Undo).") : ("Failed: " + err);
+            res.Verification = ok && !dryRun ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.NotRun;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            var g = after != null ? after.PrimaryGpu : null;
+            if (g == null || !g.NvidiaShaderCacheMB.HasValue) return VerificationOutcome.InsufficientEvidence;
+            return (g.NvidiaShaderCacheMB.Value >= 10240u || g.NvidiaShaderCacheMB.Value == 0xFFFFFFFFu)
+                ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured
+                : VerificationOutcome.ConfigurationFailed;
+        }
+    }
+
+    // STAGE 3: NVIDIA Low Latency Mode (NVAPI DRS 0x00A879CF)
+    // Sets Low Latency Mode to On (1) — caps pre-rendered frames to 1 without Ultra's CPU-bound pacing risk.
+    public class NvidiaLowLatencyRule : IOptimizationRule
+    {
+        public RuleMetadata Meta { get; private set; }
+        public NvidiaLowLatencyRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "gfx.nvidia_low_latency_mode",
+                StageNumber = 3,
+                Domain = "Graphics & Displays",
+                OutcomeGroup = "Lower input latency",
+                Title = "Enable NVIDIA Low Latency Mode (On)",
+                VerifiedConditionTitle = "NVIDIA Low Latency Mode is active",
+                Summary = "Caps the driver's pre-rendered frame queue to 1 (On) for DX9/DX11 titles that do not implement NVIDIA Reflex natively, reducing input latency without Ultra's pacing overhead.",
+                WhyItMatters = "Queued pre-rendered frames add 1-2 frames of input latency when GPU utilization approaches 99% in games without native Reflex support.",
+                TechnicalDetail = "Uses documented NVAPI DRS BaseProfile setting 0x00A879CF (0 -> 1 On). Titles with native NVIDIA Reflex override this automatically. Reversible via write-ahead journal.",
+                ExpectedBenefit = "Lower render-queue input latency under high GPU load; best verified via A/B experiment.",
+                Tradeoff = "Experimental; may slightly reduce peak FPS in heavily CPU-bound legacy titles. Reversible via Undo.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.Moderate,
+                ExecutionTier = 37,
+                RequiresAdmin = false,
+                RequiresRestart = false
+            };
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            var g = model.Capabilities != null ? model.Capabilities.PrimaryGpu : null;
+            if (g == null || !string.Equals(g.Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase) || !g.NvidiaLowLatencyMode.HasValue)
+            {
+                reason = "NVIDIA NVAPI Low Latency Mode telemetry unavailable.";
+                return false;
+            }
+            reason = "NVIDIA GPU with readable NVAPI Low Latency Mode.";
+            return true;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            int? cur = app ? model.Capabilities.PrimaryGpu.NvidiaLowLatencyMode : null;
+            bool enabled = !cur.HasValue || cur.Value >= 1;
+            string label = cur == 2 ? "Ultra" : (cur == 1 ? "On" : (cur == 0 ? "Off" : "Unknown"));
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = enabled,
+                CheckOutcome = !app ? CheckOutcome.Passed : (enabled ? CheckOutcome.Passed : CheckOutcome.FixAvailable),
+                MetricBadge = enabled ? ("LLM: " + label) : "LLM: Off",
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = app ? ("NVAPI BaseProfile Low Latency Mode: " + label) : "NVAPI DRS not present",
+                PlannedActionSummary = enabled ? "Low Latency Mode is already active" : "Set NVIDIA Low Latency Mode to On (0x00A879CF = 1) — verify via experiment"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            var drs = mutator as INvidiaDrsMutator;
+            if (drs == null) { res.Success = false; res.Message = "NVAPI DRS mutator unavailable."; return res; }
+            string err;
+            bool ok = drs.SetGlobalSetting(NvidiaDrsApi.LOW_LATENCY_MODE_ID, 1u, dryRun, out err);
+            res.Success = ok;
+            res.Message = ok ? (dryRun ? "[Dry-Run] Would set NVIDIA Low Latency Mode to On." : "Enabled NVIDIA Low Latency Mode (On; reversible via Undo).") : ("Failed: " + err);
+            res.Verification = ok && !dryRun ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.NotRun;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            var g = after != null ? after.PrimaryGpu : null;
+            if (g == null || !g.NvidiaLowLatencyMode.HasValue) return VerificationOutcome.InsufficientEvidence;
+            return g.NvidiaLowLatencyMode.Value >= 1 ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
+        }
+    }
+
+    // STAGE 2: Desktop AC Core Parking Unpark (CPMINCORES = 100 on active power scheme)
+    // Strictly refused on laptops, battery power, or thermally constrained systems!
+    public class CpuCoreParkingAcRule : IOptimizationRule
+    {
+        const string ProcSubgroup = "54533251-82be-4824-96c1-47b60b740d00";
+        const string CpMinCores = "0cc5b647-c1df-4637-891a-dec35c318583";
+        public RuleMetadata Meta { get; private set; }
+        public CpuCoreParkingAcRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "cpu.core_parking_ac",
+                StageNumber = 2,
+                Domain = "Processor & Scheduling",
+                OutcomeGroup = "Smoother frame delivery",
+                Title = "Unpark desktop CPU cores on AC power",
+                VerifiedConditionTitle = "Desktop CPU cores remain unparked on AC power",
+                Summary = "Your active desktop power scheme allows Windows to park CPU cores on AC power. Unparking cores on plugged-in desktops eliminates wake-latency micro-stutters during bursty workloads.",
+                WhyItMatters = "Core parking saves minimal power on wall-powered desktops but can introduce 1-4ms scheduling hiccups when a game or audio thread suddenly demands a parked core.",
+                TechnicalDetail = "Sets ACSettingIndex=100 on the active power scheme's CPMINCORES (0cc5b647-c1df-4637-891a-dec35c318583). Strictly disabled on laptops, battery power, and thermally constrained systems.",
+                ExpectedBenefit = "More consistent 1% low frame pacing and audio/input responsiveness on desktop CPUs.",
+                Tradeoff = "Slightly higher idle package power draw (typically 2-5W). Experimental; reversible via Undo.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.Moderate,
+                ExecutionTier = 24,
+                RequiresAdmin = true,
+                RequiresRestart = false,
+                DependsOnFacts = new[] { "sys.form_factor" }
+            };
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            var cap = model.Capabilities;
+            if (cap.FormFactor == FormFactor.Laptop || cap.FormFactor == FormFactor.Handheld || cap.OnBatteryPower)
+            {
+                reason = "Core parking is preserved on laptops and battery-powered devices to protect battery life and thermals.";
+                return false;
+            }
+            if (cap.IsThermallyConstrained)
+            {
+                reason = "Core parking is preserved while system is thermally constrained.";
+                return false;
+            }
+            Guid g;
+            if (!cap.Os.AcCoreParkingMinPct.HasValue || string.IsNullOrWhiteSpace(cap.Os.ActivePowerPlanGuid) || !Guid.TryParse(cap.Os.ActivePowerPlanGuid.Trim('{', '}'), out g))
+            {
+                reason = "Active power scheme AC core parking setting unavailable.";
+                return false;
+            }
+            reason = "Plugged-in desktop with readable active power scheme core parking state.";
+            return true;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            int? pct = app ? model.Capabilities.Os.AcCoreParkingMinPct : null;
+            bool unparked = !app || (pct.HasValue && pct.Value >= 100);
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = unparked,
+                CheckOutcome = !app ? CheckOutcome.Passed : (unparked ? CheckOutcome.Passed : CheckOutcome.FixAvailable),
+                MetricBadge = pct.HasValue ? (pct.Value >= 100 ? "Unparked (100%)" : ("Min active: " + pct.Value + "%")) : "Preserved",
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = pct.HasValue ? ("AC core parking minimum active cores: " + pct.Value + "%") : reason,
+                PlannedActionSummary = unparked ? "No change needed" : "Set AC core parking minimum to 100% on active desktop power plan"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            if (!mutator.IsElevated && !dryRun) { res.Success = false; res.Message = "Requires Administrator privileges."; return res; }
+            string guid = (model.Capabilities.Os.ActivePowerPlanGuid ?? "").Trim('{', '}');
+            Guid parsed;
+            if (!Guid.TryParse(guid, out parsed)) { res.Success = false; res.Message = "Invalid active power scheme GUID."; return res; }
+            string subKey = @"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\" + parsed.ToString("D") + @"\" + ProcSubgroup + @"\" + CpMinCores;
+            res.Changes.Add(mutator.WriteRegistry(RegistryHive.LocalMachine, subKey, "ACSettingIndex", 100, RegistryValueKind.DWord, dryRun));
+            res.Success = true;
+            res.Message = dryRun ? "[Dry-Run] Would unpark desktop CPU cores on AC power (ACSettingIndex=100)." : "Unparked desktop CPU cores on AC power (reversible via Undo).";
+            res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            if (after == null || !after.Os.AcCoreParkingMinPct.HasValue) return VerificationOutcome.InsufficientEvidence;
+            return after.Os.AcCoreParkingMinPct.Value >= 100 ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
+        }
+    }
+
+    // STAGE 5: True Debloater — Stop Chromium Browsers Running Hidden in Background (0-UAC HKCU Policy)
+    public class BrowserBackgroundDebloatRule : IOptimizationRule
+    {
+        public RuleMetadata Meta { get; private set; }
+        public BrowserBackgroundDebloatRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "debloat.browser_background_mode",
+                StageNumber = 5,
+                Domain = "Background Overhead",
+                OutcomeGroup = "Less background overhead",
+                Title = "Stop browsers from running hidden background apps after closing",
+                VerifiedConditionTitle = "Browsers do not linger in the background after closing",
+                Summary = "Chromium browsers (Chrome, Edge, Brave) keep hidden background processes and extensions alive even after you close all windows, consuming RAM and waking CPU cores.",
+                WhyItMatters = "Preventing lingering browser background processes reclaims hundreds of MB of RAM and eliminates background timer wakeups during gaming or creative work without affecting open browsing sessions.",
+                TechnicalDetail = "Sets documented per-user policy HKCU\\SOFTWARE\\Policies\\<Browser>\\BackgroundModeEnabled = 0 (no Administrator elevation required; fully reversible via Undo).",
+                ExpectedBenefit = "Lower idle RAM footprint and fewer background CPU wakeups when browsers are closed.",
+                Tradeoff = "Browser push notifications will only arrive while a browser window is open; reversible via Undo.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 45,
+                RequiresAdmin = false,
+                RequiresRestart = false
+            };
+        }
+
+        List<Tuple<string, string, bool?>> GetAffectedBrowsers(SystemCapabilities cap)
+        {
+            var list = new List<Tuple<string, string, bool?>>();
+            if (cap == null) return list;
+            bool hasChrome = cap.RunningProcesses.Any(p => string.Equals(p, "chrome", StringComparison.OrdinalIgnoreCase)) || cap.Os.ChromeBackgroundModeEnabled == true;
+            bool hasEdge = cap.RunningProcesses.Any(p => string.Equals(p, "msedge", StringComparison.OrdinalIgnoreCase)) || cap.Os.EdgeBackgroundModeEnabled == true;
+            bool hasBrave = cap.RunningProcesses.Any(p => string.Equals(p, "brave", StringComparison.OrdinalIgnoreCase)) || cap.Os.BraveBackgroundModeEnabled == true;
+            if (hasChrome && cap.Os.ChromeBackgroundModeEnabled != false)
+                list.Add(Tuple.Create("Google Chrome", @"SOFTWARE\Policies\Google\Chrome", cap.Os.ChromeBackgroundModeEnabled));
+            if (hasEdge && cap.Os.EdgeBackgroundModeEnabled != false)
+                list.Add(Tuple.Create("Microsoft Edge", @"SOFTWARE\Policies\Microsoft\Edge", cap.Os.EdgeBackgroundModeEnabled));
+            if (hasBrave && cap.Os.BraveBackgroundModeEnabled != false)
+                list.Add(Tuple.Create("Brave", @"SOFTWARE\Policies\BraveSoftware\Brave", cap.Os.BraveBackgroundModeEnabled));
+            return list;
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            var cap = model.Capabilities;
+            bool anyBrowser = cap.RunningProcesses.Any(p =>
+                string.Equals(p, "chrome", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p, "msedge", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p, "brave", StringComparison.OrdinalIgnoreCase))
+                || cap.Os.ChromeBackgroundModeEnabled.HasValue
+                || cap.Os.EdgeBackgroundModeEnabled.HasValue
+                || cap.Os.BraveBackgroundModeEnabled.HasValue;
+            reason = anyBrowser ? "Active or configured Chromium browser detected." : "No Chromium browser background mode activity detected.";
+            return anyBrowser;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            var targets = app ? GetAffectedBrowsers(model.Capabilities) : new List<Tuple<string, string, bool?>>();
+            bool opt = targets.Count == 0;
+            string names = opt ? "Disabled" : string.Join(", ", targets.Select(t => t.Item1).ToArray());
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = opt,
+                CheckOutcome = !app ? CheckOutcome.Passed : (opt ? CheckOutcome.Passed : CheckOutcome.FixAvailable),
+                MetricBadge = opt ? "Background off" : (targets.Count + " browser(s)"),
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = opt ? "Browser background-mode policy is disabled for detected browsers" : ("Background mode allowed for: " + names),
+                PlannedActionSummary = opt ? "No change needed" : ("Disable hidden background mode for " + names + " (0-UAC HKCU policy)")
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            var targets = GetAffectedBrowsers(model.Capabilities);
+            if (targets.Count == 0) { res.Success = true; res.Skipped = true; res.Message = "Browser background mode already disabled."; return res; }
+            foreach (var t in targets)
+                res.Changes.Add(mutator.WriteRegistry(RegistryHive.CurrentUser, t.Item2, "BackgroundModeEnabled", 0, RegistryValueKind.DWord, dryRun));
+            res.Success = true;
+            res.Message = dryRun
+                ? "[Dry-Run] Would disable background mode for " + string.Join(", ", targets.Select(x => x.Item1).ToArray()) + "."
+                : "Disabled hidden background mode for " + string.Join(", ", targets.Select(x => x.Item1).ToArray()) + " (reversible via Undo).";
+            res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            if (after == null) return VerificationOutcome.InsufficientEvidence;
+            return GetAffectedBrowsers(after).Count == 0 ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
+        }
+    }
+
+    // STAGE 5: True Debloater — Disable Redundant Xbox Game Bar Overlay Hook When Other Overlays Are Active
+    public class RedundantOverlaysRule : IOptimizationRule
+    {
+        const string GbKey = @"Software\Microsoft\GameBar";
+        public RuleMetadata Meta { get; private set; }
+        public RedundantOverlaysRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "debloat.redundant_overlays",
+                StageNumber = 5,
+                Domain = "Background Overhead",
+                OutcomeGroup = "Less background overhead",
+                Title = "Disable redundant Game Bar overlay hook",
+                VerifiedConditionTitle = "No redundant Game Bar overlay contention",
+                Summary = "Xbox Game Bar overlay hook is enabled alongside another active overlay/recorder (OBS, Discord, NVIDIA Overlay, or Steam). Disabling the redundant Game Bar hook reduces DXGI presentation overhead while keeping Windows Game Mode active.",
+                WhyItMatters = "Stacking multiple DirectX/DXGI overlay hooks increases frame-presentation latency and can interfere with MPO hardware composition.",
+                TechnicalDetail = "Sets HKCU\\Software\\Microsoft\\GameBar\\UseNexusForGameBarEnabled = 0 (0-UAC, leaves AllowAutoGameMode untouched, reversible via Undo).",
+                ExpectedBenefit = "Cleaner DXGI presentation path and fewer overlay hooks.",
+                Tradeoff = "Pressing the Xbox controller Guide button will not open Game Bar; reversible via Undo.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 46,
+                RequiresAdmin = false,
+                RequiresRestart = false
+            };
+        }
+
+        static bool HasOtherOverlayOrRecorder(SystemCapabilities cap)
+        {
+            if (cap == null) return false;
+            return cap.RunningProcesses.Any(p =>
+                string.Equals(p, "obs64", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p, "obs32", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p, "Discord", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p, "NVIDIA Overlay", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p, "MedalEncoder", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p, "steam", StringComparison.OrdinalIgnoreCase));
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            bool hasOther = HasOtherOverlayOrRecorder(model.Capabilities);
+            bool hasGb = model.Capabilities.Os.GameBarEnabled.HasValue;
+            reason = (hasOther && hasGb) ? "Xbox Game Bar hook detected alongside another overlay or capture tool." : "No redundant Game Bar overlay contention detected.";
+            return hasOther && hasGb;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            bool redundant = app && model.Capabilities.Os.GameBarEnabled == true;
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = !redundant,
+                CheckOutcome = !app ? CheckOutcome.Passed : (redundant ? CheckOutcome.FixAvailable : CheckOutcome.Passed),
+                MetricBadge = redundant ? "Stacked overlays" : "Clean",
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = redundant ? "Xbox Game Bar hook active alongside another overlay/recorder" : "No redundant Game Bar hook contention",
+                PlannedActionSummary = redundant ? "Disable Xbox Game Bar overlay hook (Game Mode stays enabled)" : "No change needed"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            if (model.Capabilities.Os.GameBarEnabled != true) { res.Success = true; res.Skipped = true; res.Message = "Game Bar overlay hook already disabled."; return res; }
+            res.Changes.Add(mutator.WriteRegistry(RegistryHive.CurrentUser, GbKey, "UseNexusForGameBarEnabled", 0, RegistryValueKind.DWord, dryRun));
+            res.Success = true;
+            res.Message = dryRun ? "[Dry-Run] Would disable redundant Xbox Game Bar overlay hook." : "Disabled redundant Xbox Game Bar overlay hook (reversible via Undo).";
+            res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            if (after == null || !after.Os.GameBarEnabled.HasValue) return VerificationOutcome.InsufficientEvidence;
+            return after.Os.GameBarEnabled == false ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
+        }
+    }
+
+    // STAGE 6: Wired Desktop Ethernet Power Saving & RSS Optimization (*EEE = 0, *RSS = 1)
+    // Strictly refuses Wi-Fi adapters, laptops, and battery power!
+    public class EthernetPowerSavingRule : IOptimizationRule
+    {
+        public RuleMetadata Meta { get; private set; }
+        public EthernetPowerSavingRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "net.adapter_power_saving",
+                StageNumber = 6,
+                Domain = "Network & Audio",
+                OutcomeGroup = "Lower network latency",
+                Title = "Optimize wired Ethernet latency (disable EEE, enable RSS)",
+                VerifiedConditionTitle = "Wired Ethernet adapter configured for low latency",
+                Summary = "Your active wired desktop Ethernet adapter has Energy-Efficient Ethernet (EEE) enabled or Receive Side Scaling (RSS) disabled. Adjusting these reduces packet-wake jitter and spreads network interrupts across CPU cores.",
+                WhyItMatters = "EEE puts the Ethernet PHY into low-power idle states between bursts, causing periodic latency spikes in real-time games and voice chat; RSS prevents a single CPU core from bottlenecking packet processing.",
+                TechnicalDetail = "Sets *EEE=\"0\" (and *RSS=\"1\" if disabled) under the active Ethernet adapter's HKLM Control\\Class\\{4d36e972-...}\\00xx key. Strictly desktop wired Ethernet only; reversible via Undo.",
+                ExpectedBenefit = "More consistent ping and lower packet jitter on wired desktop connections.",
+                Tradeoff = "Negligible (~0.5W) Ethernet PHY power increase. Experimental; takes effect on adapter re-init/restart. Reversible via Undo.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.Moderate,
+                ExecutionTier = 60,
+                RequiresAdmin = true,
+                RequiresRestart = true,
+                DependsOnFacts = new[] { "sys.form_factor" }
+            };
+        }
+
+        static NetworkInfo FindTargetEthernet(SystemCapabilities cap)
+        {
+            if (cap == null || cap.Networks == null) return null;
+            return cap.Networks.FirstOrDefault(n =>
+                n.IsEthernet &&
+                !string.IsNullOrEmpty(n.RegistrySubKey) &&
+                (n.EeeEnabled == true || n.RssEnabled == false));
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            var cap = model.Capabilities;
+            if (cap.FormFactor == FormFactor.Laptop || cap.FormFactor == FormFactor.Handheld || cap.OnBatteryPower)
+            {
+                reason = "Ethernet power saving is preserved on laptops and battery-powered devices.";
+                return false;
+            }
+            var eth = cap.Networks != null ? cap.Networks.FirstOrDefault(n => n.IsEthernet && (n.EeeEnabled.HasValue || n.RssEnabled.HasValue)) : null;
+            if (eth == null)
+            {
+                reason = "No active wired Ethernet adapter with readable EEE/RSS settings found.";
+                return false;
+            }
+            reason = "Active wired desktop Ethernet adapter with readable EEE/RSS configuration.";
+            return true;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            var eth = app ? model.Capabilities.Networks.FirstOrDefault(n => n.IsEthernet && (n.EeeEnabled.HasValue || n.RssEnabled.HasValue)) : null;
+            bool needsFix = eth != null && (eth.EeeEnabled == true || eth.RssEnabled == false);
+            string state = eth == null ? reason
+                : string.Format("{0}: EEE={1}, RSS={2}", eth.Name,
+                    eth.EeeEnabled.HasValue ? (eth.EeeEnabled.Value ? "On" : "Off") : "Unknown",
+                    eth.RssEnabled.HasValue ? (eth.RssEnabled.Value ? "On" : "Off") : "Unknown");
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = !needsFix,
+                CheckOutcome = !app ? CheckOutcome.Passed : (needsFix ? CheckOutcome.FixAvailable : CheckOutcome.Passed),
+                MetricBadge = needsFix ? (eth.EeeEnabled == true ? "EEE On" : "RSS Off") : "Low-latency",
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = state,
+                PlannedActionSummary = needsFix ? "Disable Energy-Efficient Ethernet (*EEE=0) and ensure Receive Side Scaling (*RSS=1)" : "No change needed"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            if (!mutator.IsElevated && !dryRun) { res.Success = false; res.Message = "Requires Administrator privileges."; return res; }
+            var eth = FindTargetEthernet(model.Capabilities);
+            if (eth == null) { res.Success = true; res.Skipped = true; res.Message = "Wired Ethernet adapter already configured for low latency."; return res; }
+            if (eth.EeeEnabled == true)
+                res.Changes.Add(mutator.WriteRegistry(RegistryHive.LocalMachine, eth.RegistrySubKey, "*EEE", "0", RegistryValueKind.String, dryRun));
+            if (eth.RssEnabled == false)
+                res.Changes.Add(mutator.WriteRegistry(RegistryHive.LocalMachine, eth.RegistrySubKey, "*RSS", "1", RegistryValueKind.String, dryRun));
+            res.Success = true;
+            res.Message = dryRun ? "[Dry-Run] Would optimize wired Ethernet EEE/RSS settings." : "Updated wired Ethernet EEE/RSS settings (takes effect after adapter reset or reboot; reversible via Undo).";
+            res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.RestartRequired;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            if (after == null) return VerificationOutcome.InsufficientEvidence;
+            var eth = after.Networks != null ? after.Networks.FirstOrDefault(n => n.IsEthernet && (n.EeeEnabled.HasValue || n.RssEnabled.HasValue)) : null;
+            if (eth == null) return VerificationOutcome.InsufficientEvidence;
+            bool ok = (eth.EeeEnabled != true) && (eth.RssEnabled != false);
+            return ok ? VerificationOutcome.RestartRequired : VerificationOutcome.ConfigurationFailed;
         }
     }
 }

@@ -25,6 +25,7 @@ namespace Eve.Tests
         public Dictionary<string, RegistryValueKind> RegKind = new Dictionary<string, RegistryValueKind>(StringComparer.OrdinalIgnoreCase);
         public string PowerPlan = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"; // Default High Performance GUID
         public int NvidiaPowerMode = 5;
+        public Dictionary<uint, uint> NvidiaDrsSettings = new Dictionary<uint, uint>();
         public bool HasNvidiaDrs = true;
         public int WriteCount = 0;
         public Func<RegistryHive, string, string, Exception> WriteInterceptor;
@@ -104,10 +105,30 @@ namespace Eve.Tests
 
         public bool SetGlobalPowerMode(int mode, bool dryRun, out string error)
         {
+            return SetGlobalSetting(NvidiaDrsApi.PREFERRED_PSTATE_ID, unchecked((uint)mode), dryRun, out error);
+        }
+
+        public bool TryGetGlobalSetting(uint settingId, out uint value)
+        {
+            value = 0;
+            if (!HasNvidiaDrs) return false;
+            if (settingId == NvidiaDrsApi.PREFERRED_PSTATE_ID) { value = unchecked((uint)NvidiaPowerMode); return true; }
+            if (NvidiaDrsSettings.TryGetValue(settingId, out value)) return true;
+            value = 0;
+            return true;
+        }
+
+        public bool SetGlobalSetting(uint settingId, uint value, bool dryRun, out string error)
+        {
             error = "";
             if (!HasNvidiaDrs) { error = "NVAPI unavailable in mock"; return false; }
-            if (mode != 0 && mode != 1 && mode != 5) { error = "Unsupported mode"; return false; }
-            if (!dryRun) { NvidiaPowerMode = mode; WriteCount++; }
+            if (!NvidiaDrsApi.IsAuthorizedSettingAndValue(settingId, value)) { error = "Unsupported DRS setting/value"; return false; }
+            if (!dryRun)
+            {
+                if (settingId == NvidiaDrsApi.PREFERRED_PSTATE_ID) NvidiaPowerMode = unchecked((int)value);
+                else NvidiaDrsSettings[settingId] = value;
+                WriteCount++;
+            }
             return true;
         }
     }
@@ -469,6 +490,7 @@ namespace Eve.Tests
             ChallengeLab.RunAll(Assert);
             VeritasTests.RunAll(Assert);
             PropertyTests.RunAll(Assert);
+            ApexChallengeTests.RunAll(Assert);
 
             Console.WriteLine(string.Format("\nEVE LAB Summary: {0} passed, {1} failed. (All tests above are Simulation/Integration; run eve-cli on host for Physical Hardware validation.)", _pass, _fail));
             return _fail == 0 ? 0 : 1;

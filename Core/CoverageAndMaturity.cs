@@ -116,6 +116,19 @@ namespace Eve.Core
                         },
                         new ExpectedCapability
                         {
+                            CapabilityId = "cpu.core_parking_desktop_ac",
+                            Name = "Desktop AC CPU core parking unpark (CPMINCORES)",
+                            StageNumber = 2,
+                            Applicability = "Plugged-in, non-thermally-constrained desktops",
+                            RequiredContext = "FormFactor, OnBattery, ThermalState, ActivePowerPlanGuid, ACSettingIndex",
+                            RequiredMeasurements = "Active power scheme CPMINCORES ACSettingIndex",
+                            ResolutionPathway = "Reversible HKLM ACSettingIndex=100 (Admin required; refused on laptops/battery/thermal)",
+                            SupportedEnvironments = "Windows 10/11 plugged-in desktops",
+                            CoveredByRuleIds = new[] { "cpu.core_parking_ac" },
+                            Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = false, PerformanceValidated = false }
+                        },
+                        new ExpectedCapability
+                        {
                             CapabilityId = "cpu.sustained_boost_thermal",
                             Name = "CPU sustained boost & package thermal throttling",
                             StageNumber = 2,
@@ -205,14 +218,14 @@ namespace Eve.Core
                         new ExpectedCapability
                         {
                             CapabilityId = "gfx.nvidia_driver_power_policy",
-                            Name = "NVIDIA NVAPI global driver power-management profile",
+                            Name = "NVIDIA NVAPI global driver profile (Power Mode, Shader Cache, Low Latency)",
                             StageNumber = 3,
                             Applicability = "NVIDIA GPUs with NVAPI DRS access",
-                            RequiredContext = "NVDRS BaseProfile 0x1057EB71 value, GPU power draw, GPU temp & utilization",
-                            RequiredMeasurements = "Live NVAPI DRS setting + pre/post power and clock telemetry",
-                            ResolutionPathway = "Bounded reversible experiment testing Optimal/Adaptive vs Prefer Max Performance",
+                            RequiredContext = "NVDRS BaseProfile 0x1057EB71, 0x10834FEE, 0x00A879CF, drive free space, GPU telemetry",
+                            RequiredMeasurements = "Live NVAPI DRS settings + pre/post power and workload telemetry",
+                            ResolutionPathway = "Bounded reversible NVAPI BaseProfile adjustments (0-UAC) with write-ahead journal",
                             SupportedEnvironments = "Windows 10/11 NVIDIA R470+ (nvapi64.dll)",
-                            CoveredByRuleIds = new[] { "gfx.nvidia_global_power_policy" },
+                            CoveredByRuleIds = new[] { "gfx.nvidia_global_power_policy", "gfx.nvidia_shader_cache_size", "gfx.nvidia_low_latency_mode" },
                             Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = true, PerformanceValidated = false }
                         }
                     }
@@ -329,14 +342,14 @@ namespace Eve.Core
                         new ExpectedCapability
                         {
                             CapabilityId = "debloat.startup_and_launchers",
-                            Name = "Startup clutter, redundant launchers & OEM updaters",
+                            Name = "Startup clutter, browser background apps & redundant overlays",
                             StageNumber = 5,
                             Applicability = "All Windows systems",
-                            RequiredContext = "HKCU/HKLM Run entries, running launcher/OEM processes, RAM pressure",
-                            RequiredMeasurements = "Registry Run keys + active process list",
-                            ResolutionPathway = "Prefer reversible startup disable over uninstall; preserve security, audio, and driver utilities",
+                            RequiredContext = "HKCU/HKLM Run entries, Chromium BackgroundModeEnabled policy, Game Bar & active overlays, RAM pressure",
+                            RequiredMeasurements = "Registry Run/Policies/GameBar keys + active process list",
+                            ResolutionPathway = "Reversible 0-UAC HKCU startup/policy/overlay disable; preserves security, audio, and driver utilities",
                             SupportedEnvironments = "All Windows systems",
-                            CoveredByRuleIds = new[] { "debloat.startup_and_launchers" },
+                            CoveredByRuleIds = new[] { "debloat.startup_and_launchers", "debloat.browser_background_mode", "debloat.redundant_overlays" },
                             Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = true, PerformanceValidated = false }
                         },
                         new ExpectedCapability
@@ -365,15 +378,15 @@ namespace Eve.Core
                         new ExpectedCapability
                         {
                             CapabilityId = "net.interface_and_audio",
-                            Name = "Active network link & audio device stack",
+                            Name = "Active network link, wired Ethernet EEE/RSS & audio device stack",
                             StageNumber = 6,
-                            Applicability = "All Windows systems",
-                            RequiredContext = "Active NIC type/speed, audio render devices, Equalizer APO hooks",
-                            RequiredMeasurements = "NetworkInterface.GetAllNetworkInterfaces",
-                            ResolutionPathway = "Informational link verification; avoids speculative TCP registry hacks",
-                            SupportedEnvironments = "All Windows systems",
-                            CoveredByRuleIds = new[] { "net.adapter_and_audio" },
-                            Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = true, PerformanceValidated = false }
+                            Applicability = "All Windows systems (EEE/RSS optimization restricted to plugged-in desktop Ethernet)",
+                            RequiredContext = "Active NIC type/speed, NIC class *EEE/*RSS keys, audio render devices, Equalizer APO hooks",
+                            RequiredMeasurements = "NetworkInterface + HKLM Control\\Class\\{4d36e972-...} adapter parameters",
+                            ResolutionPathway = "Reversible wired desktop *EEE=0 / *RSS=1 (Admin); avoids speculative TCP registry hacks",
+                            SupportedEnvironments = "All Windows systems (EEE/RSS: wired desktop Ethernet)",
+                            CoveredByRuleIds = new[] { "net.adapter_and_audio", "net.adapter_power_saving" },
+                            Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = false, PerformanceValidated = false }
                         },
                         new ExpectedCapability
                         {

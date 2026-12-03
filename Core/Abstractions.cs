@@ -44,11 +44,13 @@ namespace Eve.Core
         OperationVerification VerifyScoped(SystemCapabilities before, SystemCapabilities after, RuleExecutionResult result);
     }
 
-    // Optional bounded NVIDIA Driver Settings (NVAPI DRS) interface for reversible power-mode discovery/adjustment.
+    // Optional bounded NVIDIA Driver Settings (NVAPI DRS) interface for reversible BaseProfile setting discovery/adjustment.
     public interface INvidiaDrsMutator
     {
         bool TryGetGlobalPowerMode(out int mode);
         bool SetGlobalPowerMode(int mode, bool dryRun, out string error);
+        bool TryGetGlobalSetting(uint settingId, out uint value);
+        bool SetGlobalSetting(uint settingId, uint value, bool dryRun, out string error);
     }
 
     public interface IOptimizationRule

@@ -481,13 +481,15 @@ namespace Eve.Core
                                  ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.GigabitEthernet ||
                                  ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.FastEthernetT;
                     string spd = ni.Speed >= 1000000000 ? (Math.Round(ni.Speed / 1e9, 1) + " Gbps") : (Math.Round(ni.Speed / 1e6, 0) + " Mbps");
-                    cap.Networks.Add(new NetworkInfo
+                    var netInfo = new NetworkInfo
                     {
                         Name = ni.Name,
                         Description = ni.Description,
                         IsEthernet = isEth,
                         LinkSpeed = spd
-                    });
+                    };
+                    if (isEth) ProbeEthernetAdapterPowerSettings(ni.Id, netInfo);
+                    cap.Networks.Add(netInfo);
                 }
             }
             catch { }
@@ -502,6 +504,13 @@ namespace Eve.Core
                 var fn = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\" + activeGuid, "FriendlyName") as string;
                 if (fn != null && fn.Contains(",")) fn = fn.Substring(fn.LastIndexOf(',') + 1);
                 cap.Os.ActivePowerPlanName = !string.IsNullOrEmpty(fn) ? fn : activeGuid;
+
+                // Read active power scheme AC Core Parking minimum cores (CPMINCORES: 0..100; 100 = all cores unparked on AC)
+                const string procSub = "54533251-82be-4824-96c1-47b60b740d00";
+                const string cpMin = "0cc5b647-c1df-4637-891a-dec35c318583";
+                object cpVal = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\" + activeGuid + @"\" + procSub + @"\" + cpMin, "ACSettingIndex")
+                               ?? ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\" + procSub + @"\" + cpMin + @"\DefaultPowerSchemeValues\" + activeGuid, "ACSettingIndex");
+                if (cpVal is int) cap.Os.AcCoreParkingMinPct = (int)cpVal;
             }
 
             var hvci = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled");
@@ -509,6 +518,16 @@ namespace Eve.Core
 
             var gm = ReadReg(RegistryHive.CurrentUser, @"Software\Microsoft\GameBar", "AllowAutoGameMode");
             cap.Os.GameModeEnabled = gm is int ? ((int)gm == 1) : (bool?)null;
+
+            var gb = ReadReg(RegistryHive.CurrentUser, @"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled");
+            cap.Os.GameBarEnabled = gb is int ? ((int)gb == 1) : (bool?)null;
+
+            var chromeBg = ReadReg(RegistryHive.CurrentUser, @"SOFTWARE\Policies\Google\Chrome", "BackgroundModeEnabled");
+            cap.Os.ChromeBackgroundModeEnabled = chromeBg is int ? ((int)chromeBg != 0) : (bool?)null;
+            var edgeBg = ReadReg(RegistryHive.CurrentUser, @"SOFTWARE\Policies\Microsoft\Edge", "BackgroundModeEnabled");
+            cap.Os.EdgeBackgroundModeEnabled = edgeBg is int ? ((int)edgeBg != 0) : (bool?)null;
+            var braveBg = ReadReg(RegistryHive.CurrentUser, @"SOFTWARE\Policies\BraveSoftware\Brave", "BackgroundModeEnabled");
+            cap.Os.BraveBackgroundModeEnabled = braveBg is int ? ((int)braveBg != 0) : (bool?)null;
 
             var dvr = ReadReg(RegistryHive.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled");
             cap.Os.GameDvrEnabled = dvr is int ? ((int)dvr == 1) : (bool?)null;
@@ -741,6 +760,46 @@ namespace Eve.Core
             catch { }
         }
 
+        static void ProbeEthernetAdapterPowerSettings(string interfaceId, NetworkInfo info)
+        {
+            if (string.IsNullOrWhiteSpace(interfaceId) || info == null) return;
+            try
+            {
+                const string classBase = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+                using (var cls = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(classBase))
+                {
+                    if (cls == null) return;
+                    foreach (var sub in cls.GetSubKeyNames())
+                    {
+                        if (sub.Length != 4) continue;
+                        int num;
+                        if (!int.TryParse(sub, out num)) continue;
+                        using (var nk = cls.OpenSubKey(sub))
+                        {
+                            if (nk == null) continue;
+                            var netCfgId = nk.GetValue("NetCfgInstanceId") as string;
+                            if (!string.Equals(netCfgId, interfaceId, StringComparison.OrdinalIgnoreCase)) continue;
+                            info.RegistrySubKey = classBase + @"\" + sub;
+                            var eee = nk.GetValue("*EEE") ?? nk.GetValue("EEELinkAdvertisement");
+                            if (eee != null)
+                            {
+                                string s = eee.ToString().Trim();
+                                info.EeeEnabled = (s != "0");
+                            }
+                            var rss = nk.GetValue("*RSS");
+                            if (rss != null)
+                            {
+                                string s = rss.ToString().Trim();
+                                info.RssEnabled = (s == "1");
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
         public PerformanceBaseline CaptureBaseline()
         {
             var cap = Discover();
@@ -771,6 +830,16 @@ namespace Eve.Core
         public bool SetGlobalPowerMode(int mode, bool dryRun, out string error)
         {
             return NvidiaDrsApi.TrySetGlobalPowerMode(mode, dryRun, out error);
+        }
+
+        public bool TryGetGlobalSetting(uint settingId, out uint value)
+        {
+            return NvidiaDrsApi.TryReadGlobalSetting(settingId, out value);
+        }
+
+        public bool SetGlobalSetting(uint settingId, uint value, bool dryRun, out string error)
+        {
+            return NvidiaDrsApi.TrySetGlobalSetting(settingId, value, dryRun, out error);
         }
         public bool IsElevated
         {

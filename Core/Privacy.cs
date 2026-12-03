@@ -26,7 +26,7 @@ namespace Eve.Core
         static readonly HashSet<string> AllowedSensorKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "gpu.temp_c", "gpu.power_w", "gpu.clock_mhz", "gpu.mem_clock_mhz", "gpu.util_pct", "gpu.enc_pct", "gpu.vram_used_pct",
-            "gpu.dedicated_mem_mb", "gpu.shared_mem_mb", "gpu.nvapi_drs_power_mode",
+            "gpu.dedicated_mem_mb", "gpu.shared_mem_mb", "gpu.nvapi_drs_power_mode", "gpu.nvapi_drs_shader_cache_mb", "gpu.nvapi_drs_low_latency",
             "gpu.pstate", "gpu.thermal_throttle", "gpu.win_engine_3d_pct", "gpu.win_engine_encode_pct", "sys.dpc_time_pct", "sys.interrupt_time_pct"
         };
 
@@ -43,13 +43,20 @@ namespace Eve.Core
             return !string.IsNullOrEmpty(name) && KnownProcesses.Contains(name) ? name : "other-app";
         }
 
-        static string PowerPlanName(string guid)
+        static string PowerPlanName(string guid, string friendlyName)
         {
             string g = (guid ?? "").Trim('{', '}').ToLowerInvariant();
             if (g == "381b4222-f694-41f0-9685-ff5bb260df2e") return "Balanced";
             if (g == "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c") return "High performance";
             if (g == "e9a42b02-d5df-448d-aa00-03f14749eb61") return "Ultimate Performance";
             if (g == "a1841308-3541-4fab-bc81-f71556f20b4a") return "Power saver";
+            // Cloned Windows stock plans (e.g. powercfg -duplicatescheme Ultimate Performance) keep a custom GUID
+            // while retaining a standard category label; map strictly to the 4 stock labels to preserve replay parity without leaking custom names.
+            string fn = friendlyName ?? "";
+            if (fn.IndexOf("Ultimate", StringComparison.OrdinalIgnoreCase) >= 0) return "Ultimate Performance";
+            if (fn.IndexOf("High", StringComparison.OrdinalIgnoreCase) >= 0) return "High performance";
+            if (fn.IndexOf("Balanced", StringComparison.OrdinalIgnoreCase) >= 0) return "Balanced";
+            if (fn.IndexOf("Power saver", StringComparison.OrdinalIgnoreCase) >= 0) return "Power saver";
             return "Custom plan";
         }
 
@@ -143,6 +150,8 @@ namespace Eve.Core
                     GpuDedicatedUsedMB = g.GpuDedicatedUsedMB,
                     GpuSharedUsedMB = g.GpuSharedUsedMB,
                     NvidiaDrsPowerMode = g.NvidiaDrsPowerMode,
+                    NvidiaShaderCacheMB = g.NvidiaShaderCacheMB,
+                    NvidiaLowLatencyMode = g.NvidiaLowLatencyMode,
                     DriverBranch = SafeText(g.DriverBranch, "")
                 };
                 foreach (var p in (g.ActiveGpuProcesses ?? new List<GpuProcessActivity>()))
@@ -165,7 +174,7 @@ namespace Eve.Core
 
             int ni = 0;
             foreach (var n in src.Networks)
-                o.Networks.Add(new NetworkInfo { Name = "Adapter " + (++ni), Description = "", IsEthernet = n.IsEthernet, LinkSpeed = SafeText(n.LinkSpeed, "Unknown") });
+                o.Networks.Add(new NetworkInfo { Name = "Adapter " + (++ni), Description = "", IsEthernet = n.IsEthernet, LinkSpeed = SafeText(n.LinkSpeed, "Unknown"), EeeEnabled = n.EeeEnabled, RssEnabled = n.RssEnabled });
 
             o.Audio = new AudioInfo { EqualizerApoHooks = src.Audio.EqualizerApoHooks, HasBluetoothAudio = src.Audio.HasBluetoothAudio };
             for (int i = 0; i < (src.Audio.ActiveRenderDevices != null ? src.Audio.ActiveRenderDevices.Count : 0); i++)
@@ -175,7 +184,7 @@ namespace Eve.Core
             {
                 ProductName = SafeText(src.Os.ProductName, "Windows"),
                 BuildNumber = src.Os.BuildNumber,
-                ActivePowerPlanName = PowerPlanName(src.Os.ActivePowerPlanGuid),
+                ActivePowerPlanName = PowerPlanName(src.Os.ActivePowerPlanGuid, src.Os.ActivePowerPlanName),
                 ActivePowerPlanGuid = StockGuidOrEmpty(src.Os.ActivePowerPlanGuid),
                 VbsStatus = src.Os.VbsStatus, HvciEnabled = src.Os.HvciEnabled, GameModeEnabled = src.Os.GameModeEnabled,
                 GameDvrEnabled = src.Os.GameDvrEnabled, HagsEnabled = src.Os.HagsEnabled, MpoDisabled = src.Os.MpoDisabled,
@@ -183,6 +192,11 @@ namespace Eve.Core
                 SysMainDisabled = src.Os.SysMainDisabled, DiagTrackDisabled = src.Os.DiagTrackDisabled,
                 MemoryCompressionEnabled = src.Os.MemoryCompressionEnabled, FseGloballyDisabled = src.Os.FseGloballyDisabled,
                 TrimDisabled = src.Os.TrimDisabled, Win11WindowedGamesEnabled = src.Os.Win11WindowedGamesEnabled,
+                AcCoreParkingMinPct = src.Os.AcCoreParkingMinPct,
+                ChromeBackgroundModeEnabled = src.Os.ChromeBackgroundModeEnabled,
+                EdgeBackgroundModeEnabled = src.Os.EdgeBackgroundModeEnabled,
+                BraveBackgroundModeEnabled = src.Os.BraveBackgroundModeEnabled,
+                GameBarEnabled = src.Os.GameBarEnabled,
                 IsElevated = src.Os.IsElevated
             };
 

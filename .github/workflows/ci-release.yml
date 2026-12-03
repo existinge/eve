@@ -1,0 +1,89 @@
+name: EVE CI & Verifiable Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build EVE (Release binaries + test suite)
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+
+      - name: Run full verification & property test suite
+        shell: powershell
+        run: |
+          .\Eve.Tests.exe
+
+      - name: Package portable alpha & release bundle
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\package-alpha.ps1
+
+      - name: Generate SHA-256 checksums and SPDX-lite SBOM
+        shell: powershell
+        run: |
+          $outDir = ".\dist"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $artifacts = @("EVE.exe", "eve-cli.exe", "Eve.Core.dll", "dist\EVE-Alpha-Portable.zip") | Where-Object { Test-Path $_ }
+          $sums = foreach ($f in $artifacts) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLowerInvariant()
+            "$h  $(Split-Path $f -Leaf)"
+          }
+          $sums | Set-Content -Encoding ASCII -Path "$outDir\SHA256SUMS.txt"
+          $sbom = @{
+            spdxVersion = "SPDX-2.3"
+            dataLicense = "CC0-1.0"
+            SPDXID = "SPDXRef-DOCUMENT"
+            name = "EVE-Efficiency-Verification-Engine"
+            creationInfo = @{
+              created = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              creators = @("Tool: GitHub Actions (windows-latest)")
+            }
+            packages = @(
+              @{ name = "EVE.exe"; downloadLocation = "NOASSERTION"; licenseConcluded = "MIT"; runtime = ".NET Framework 4.8 (Windows built-in)" },
+              @{ name = "eve-cli.exe"; downloadLocation = "NOASSERTION"; licenseConcluded = "MIT"; runtime = ".NET Framework 4.8 (Windows built-in)" },
+              @{ name = "Eve.Core.dll"; downloadLocation = "NOASSERTION"; licenseConcluded = "MIT"; dependencies = @("Zero third-party NuGet packages; Windows OS DLLs + optional nvapi64.dll / nvml.dll / atiadlxx.dll") }
+            )
+          }
+          $sbom | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -Path "$outDir\EVE.spdx.json"
+
+      - name: Attest build provenance (SLSA / GitHub Artifact Attestations)
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            EVE.exe
+            eve-cli.exe
+            Eve.Core.dll
+            dist/EVE-Alpha-Portable.zip
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: eve-windows-build
+          path: |
+            EVE.exe
+            eve-cli.exe
+            Eve.Core.dll
+            dist/EVE-Alpha-Portable.zip
+            dist/SHA256SUMS.txt
+            dist/EVE.spdx.json

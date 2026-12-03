@@ -345,11 +345,11 @@ namespace Eve.Core
                 IsValid = nvGpu.IsThermallyThrottled.HasValue
             });
 
-            // Documented NVAPI DRS BaseProfile Power Management Mode & Driver Branch
+            // Documented NVAPI DRS BaseProfile Power Mode, Shader Cache Size, Low Latency Mode & Driver Branch
             try
             {
-                string branch; int drsMode;
-                if (NvidiaDrsApi.TryReadGlobalState(out branch, out drsMode))
+                string branch; int drsMode; uint? shaderCache; int? lowLatency;
+                if (NvidiaDrsApi.TryReadGlobalState(out branch, out drsMode, out shaderCache, out lowLatency))
                 {
                     if (!string.IsNullOrEmpty(branch)) nvGpu.DriverBranch = branch;
                     if (drsMode >= 0)
@@ -360,6 +360,26 @@ namespace Eve.Core
                         {
                             Key = "gpu.nvapi_drs_power_mode", Subsystem = "Graphics", Source = "NVAPI DRS",
                             Availability = SensorAvailability.Available, NumericValue = drsMode, StringValue = modeName, TimestampUtc = now, IsValid = true
+                        });
+                    }
+                    if (shaderCache.HasValue)
+                    {
+                        nvGpu.NvidiaShaderCacheMB = shaderCache.Value;
+                        string scName = shaderCache.Value == 0xFFFFFFFFu ? "Unlimited" : (shaderCache.Value == 0 ? "Driver Default" : (shaderCache.Value >= 1024 ? ((shaderCache.Value / 1024) + " GB") : (shaderCache.Value + " MB")));
+                        readings.Add(new SensorReading
+                        {
+                            Key = "gpu.nvapi_drs_shader_cache_mb", Subsystem = "Graphics", Source = "NVAPI DRS",
+                            Availability = SensorAvailability.Available, NumericValue = shaderCache.Value == 0xFFFFFFFFu ? -1 : (double)shaderCache.Value, StringValue = scName, TimestampUtc = now, IsValid = true
+                        });
+                    }
+                    if (lowLatency.HasValue)
+                    {
+                        nvGpu.NvidiaLowLatencyMode = lowLatency.Value;
+                        string llName = lowLatency.Value == 2 ? "Ultra" : (lowLatency.Value == 1 ? "On" : "Off");
+                        readings.Add(new SensorReading
+                        {
+                            Key = "gpu.nvapi_drs_low_latency", Subsystem = "Graphics", Source = "NVAPI DRS",
+                            Availability = SensorAvailability.Available, NumericValue = lowLatency.Value, StringValue = llName, TimestampUtc = now, IsValid = true
                         });
                     }
                 }
@@ -801,10 +821,21 @@ namespace Eve.Core
         }
     }
 
-    // Documented NVIDIA NVAPI Driver Settings (DRS) interface for reading/reversibly setting BaseProfile Power Mode (0x1057EB71).
+    // Documented NVIDIA NVAPI Driver Settings (DRS) interface for reading/reversibly setting BaseProfile settings:
+    //   0x1057EB71 (Power Management Mode), 0x10834FEE (Shader Cache Size), 0x00A879CF (Low Latency Mode).
     public static class NvidiaDrsApi
     {
-        const uint PREFERRED_PSTATE_ID = 0x1057EB71;
+        public const uint PREFERRED_PSTATE_ID = 0x1057EB71;
+        public const uint SHADER_CACHE_SIZE_ID = 0x10834FEE;
+        public const uint LOW_LATENCY_MODE_ID = 0x00A879CF;
+
+        public static bool IsAuthorizedSettingAndValue(uint settingId, uint value)
+        {
+            if (settingId == PREFERRED_PSTATE_ID) return value == 0 || value == 1 || value == 5;
+            if (settingId == SHADER_CACHE_SIZE_ID) return value == 0 || value == 1024 || value == 5120 || value == 10240 || value == 102400 || value == 0xFFFFFFFFu;
+            if (settingId == LOW_LATENCY_MODE_ID) return value == 0 || value == 1 || value == 2;
+            return false;
+        }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         struct NVDRS_SETTING
@@ -859,7 +890,13 @@ namespace Eve.Core
 
         public static bool TryReadGlobalState(out string driverBranch, out int powerMode)
         {
-            driverBranch = ""; powerMode = -1;
+            uint? sc; int? ll;
+            return TryReadGlobalState(out driverBranch, out powerMode, out sc, out ll);
+        }
+
+        public static bool TryReadGlobalState(out string driverBranch, out int powerMode, out uint? shaderCacheMB, out int? lowLatencyMode)
+        {
+            driverBranch = ""; powerMode = -1; shaderCacheMB = null; lowLatencyMode = null;
             NvQueryInterface qi;
             if (!Init(out qi)) return false;
             try
@@ -878,9 +915,16 @@ namespace Eve.Core
                         IntPtr prof;
                         if (((NvGetProf)Marshal.GetDelegateForFunctionPointer(qi(0xDA8466A0), typeof(NvGetProf)))(sess, out prof) == 0 && prof != IntPtr.Zero)
                         {
-                            var st = NewSetting(PREFERRED_PSTATE_ID, 0);
-                            if (((NvGetSet)Marshal.GetDelegateForFunctionPointer(qi(0x73BF8338), typeof(NvGetSet)))(sess, prof, PREFERRED_PSTATE_ID, ref st) == 0)
-                                powerMode = unchecked((int)st.currentValue);
+                            var getSet = (NvGetSet)Marshal.GetDelegateForFunctionPointer(qi(0x73BF8338), typeof(NvGetSet));
+                            var stP = NewSetting(PREFERRED_PSTATE_ID, 0);
+                            if (getSet(sess, prof, PREFERRED_PSTATE_ID, ref stP) == 0)
+                                powerMode = unchecked((int)stP.currentValue);
+                            var stSc = NewSetting(SHADER_CACHE_SIZE_ID, 0);
+                            if (getSet(sess, prof, SHADER_CACHE_SIZE_ID, ref stSc) == 0)
+                                shaderCacheMB = stSc.currentValue;
+                            var stLl = NewSetting(LOW_LATENCY_MODE_ID, 0);
+                            if (getSet(sess, prof, LOW_LATENCY_MODE_ID, ref stLl) == 0)
+                                lowLatencyMode = unchecked((int)stLl.currentValue);
                         }
                     }
                 }
@@ -890,10 +934,47 @@ namespace Eve.Core
             catch { return false; }
         }
 
+        public static bool TryReadGlobalSetting(uint settingId, out uint value)
+        {
+            value = 0;
+            NvQueryInterface qi;
+            if (!Init(out qi)) return false;
+            try
+            {
+                IntPtr sess = IntPtr.Zero;
+                if (((NvCreateSess)Marshal.GetDelegateForFunctionPointer(qi(0x0694D52E), typeof(NvCreateSess)))(out sess) != 0 || sess == IntPtr.Zero)
+                    return false;
+                try
+                {
+                    if (((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0x375DBD6B), typeof(NvSessOp)))(sess) != 0) return false;
+                    IntPtr prof;
+                    if (((NvGetProf)Marshal.GetDelegateForFunctionPointer(qi(0xDA8466A0), typeof(NvGetProf)))(sess, out prof) != 0 || prof == IntPtr.Zero) return false;
+                    var st = NewSetting(settingId, 0);
+                    if (((NvGetSet)Marshal.GetDelegateForFunctionPointer(qi(0x73BF8338), typeof(NvGetSet)))(sess, prof, settingId, ref st) == 0)
+                    {
+                        value = st.currentValue;
+                        return true;
+                    }
+                    return false;
+                }
+                finally { ((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0xDAD9CFF8), typeof(NvSessOp)))(sess); }
+            }
+            catch { return false; }
+        }
+
         public static bool TrySetGlobalPowerMode(int mode, bool dryRun, out string error)
         {
+            return TrySetGlobalSetting(PREFERRED_PSTATE_ID, unchecked((uint)mode), dryRun, out error);
+        }
+
+        public static bool TrySetGlobalSetting(uint settingId, uint value, bool dryRun, out string error)
+        {
             error = "";
-            if (mode != 0 && mode != 1 && mode != 5) { error = "Rejected unsupported NVIDIA DRS power mode: " + mode; return false; }
+            if (!IsAuthorizedSettingAndValue(settingId, value))
+            {
+                error = string.Format("Rejected unsupported NVIDIA DRS setting 0x{0:X8} value {1}.", settingId, value);
+                return false;
+            }
             if (dryRun) return true;
             NvQueryInterface qi;
             if (!Init(out qi)) { error = "NVAPI (nvapi64.dll) unavailable."; return false; }
@@ -909,7 +990,7 @@ namespace Eve.Core
                     IntPtr prof;
                     if (((NvGetProf)Marshal.GetDelegateForFunctionPointer(qi(0xDA8466A0), typeof(NvGetProf)))(sess, out prof) != 0 || prof == IntPtr.Zero)
                     { error = "Could not open NVAPI BaseProfile."; return false; }
-                    var st = NewSetting(PREFERRED_PSTATE_ID, unchecked((uint)mode));
+                    var st = NewSetting(settingId, value);
                     int rcSet = ((NvSetSet)Marshal.GetDelegateForFunctionPointer(qi(0x577DD202), typeof(NvSetSet)))(sess, prof, ref st);
                     if (rcSet != 0) { error = "NvAPI_DRS_SetSetting failed (code " + rcSet + ")."; return false; }
                     int rcSave = ((NvSessOp)Marshal.GetDelegateForFunctionPointer(qi(0xFCBC7E14), typeof(NvSessOp)))(sess);

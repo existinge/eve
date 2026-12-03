@@ -1215,9 +1215,12 @@ namespace Eve.Ui
                         actionRow.Children.Add(testBtn);
                     }
 
+                    string badgeLine = !string.IsNullOrEmpty(chk.MetricBadge) && !string.IsNullOrEmpty(chk.TrustBadge)
+                        ? (chk.MetricBadge + "  ·  " + chk.TrustBadge)
+                        : (!string.IsNullOrEmpty(chk.MetricBadge) ? chk.MetricBadge : (chk.TrustBadge ?? ""));
                     actionRow.Children.Add(new TextBlock
                     {
-                        Text = chk.MetricBadge,
+                        Text = badgeLine,
                         FontSize = 10.5,
                         Foreground = chk.Outcome == CheckOutcome.MeasurementNeeded ? BrMuted : (chk.IsOptionalFix ? BrOptional : BrMuted),
                         VerticalAlignment = VerticalAlignment.Center,

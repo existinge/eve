@@ -173,6 +173,8 @@ namespace Eve.Core
         public double? GpuDedicatedUsedMB = null;
         public double? GpuSharedUsedMB = null;
         public int? NvidiaDrsPowerMode = null; // 0=Adaptive, 1=PreferMaxPerf, 5=OptimalPower
+        public uint? NvidiaShaderCacheMB = null; // NVAPI 0x10834FEE: 0=Default, 10240=10GB, 102400=100GB, 0xFFFFFFFF=Unlimited
+        public int? NvidiaLowLatencyMode = null; // NVAPI 0x00A879CF: 0=Off, 1=On, 2=Ultra
         public string DriverBranch = "";
         public string DeviceUuid = "";         // Stable NVML/adapter UUID for multi-GPU binding (stripped on export)
         public string PciBusId = "";           // Stable PCIe bus identifier
@@ -219,6 +221,9 @@ namespace Eve.Core
         public string Description = "Unknown";
         public bool IsEthernet = false;
         public string LinkSpeed = "Unknown";
+        public string RegistrySubKey = ""; // HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-...}\00xx (stripped on export)
+        public bool? EeeEnabled = null;    // Energy-Efficient Ethernet (*EEE / EEELinkAdvertisement)
+        public bool? RssEnabled = null;    // Receive Side Scaling (*RSS)
     }
 
     public class AudioInfo
@@ -274,6 +279,11 @@ namespace Eve.Core
         public bool? FseGloballyDisabled = null;
         public bool? TrimDisabled = null;
         public bool? Win11WindowedGamesEnabled = null;
+        public int? AcCoreParkingMinPct = null;      // Active power scheme AC CPMINCORES (0..100; 100 = unparked)
+        public bool? ChromeBackgroundModeEnabled = null;
+        public bool? EdgeBackgroundModeEnabled = null;
+        public bool? BraveBackgroundModeEnabled = null;
+        public bool? GameBarEnabled = null;          // HKCU\Software\Microsoft\GameBar\UseNexusForGameBarEnabled
         public bool IsElevated = false;
     }
 
@@ -400,6 +410,7 @@ namespace Eve.Core
         public bool SupportsDismiss = false;
         public bool IsAcknowledgedExpected = false;
         public bool IsDismissedByUser = false;
+        public string TrustBadge = ""; // Concise indicator e.g. "Reversible · Verified config" or "Reversible · Experimental"
     }
 
     public enum InvestigationOutcomeKind

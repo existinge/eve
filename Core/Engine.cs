@@ -420,13 +420,22 @@ namespace Eve.Core
                     var latestExp = ExperimentEngine.FindLatestForRule(State, r.Meta.Id);
                     bool expEligible = !ev.ExcludedByUser && !ev.SuppressedByReconciliation &&
                         (ev.CheckOutcome == CheckOutcome.FixAvailable || ev.CheckOutcome == CheckOutcome.MeasurementNeeded) &&
-                        (r.Meta.Id == "gfx.nvidia_global_power_policy" || r.Meta.Id == "cpu.timer_and_throttling" ||
-                         r.Meta.Id == "gfx.fullscreen_optimizations" || r.Meta.Id == "gfx.windowed_game_optimizations" ||
-                         r.Meta.Id == "gfx.mpo_default" || r.Meta.Id == "os.game_mode");
+                        (r.Meta.Id == "gfx.nvidia_global_power_policy" || r.Meta.Id == "gfx.nvidia_low_latency_mode" ||
+                         r.Meta.Id == "cpu.timer_and_throttling" || r.Meta.Id == "cpu.core_parking_ac" ||
+                         r.Meta.Id == "net.adapter_power_saving" || r.Meta.Id == "gfx.fullscreen_optimizations" ||
+                         r.Meta.Id == "gfx.windowed_game_optimizations" || r.Meta.Id == "gfx.mpo_default" ||
+                         r.Meta.Id == "os.game_mode");
                     string expProposal = expEligible
                         ? "Test this setting in a bounded reversible trial and keep it only if efficiency or frame pacing holds."
                         : "";
                     string expNote = latestExp != null && !string.IsNullOrEmpty(latestExp.OutcomeSummary) ? latestExp.OutcomeSummary : "";
+                    string trustBadge = "";
+                    if (!ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.FixAvailable)
+                    {
+                        trustBadge = expEligible ? "Reversible · Experimental" : "Reversible · Verified config";
+                        if (r.Meta.RequiresAdmin) trustBadge += " · Admin";
+                        if (r.Meta.RequiresRestart) trustBadge += " · Restart";
+                    }
 
                     bool isCritical = IsCriticalSafetyFinding(r.Meta.Id, model.Capabilities);
                     string measId = "", measLbl = "";
@@ -479,6 +488,7 @@ namespace Eve.Core
                         IsAutoSelected = !ev.ExcludedByUser && ev.CheckOutcome == CheckOutcome.FixAvailable && ev.Meta.Class == InterventionClass.Automatic,
                         CanIgnore = !isCritical,
                         IsIgnoredByUser = ev.ExcludedByUser && !isExpected,
+                        TrustBadge = trustBadge,
                         SubItems = ev.SubItems ?? new List<SelectableSubItem>()
                     };
                     stage.Checks.Add(chk);

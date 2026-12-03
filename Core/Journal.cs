@@ -232,6 +232,8 @@ namespace Eve.Core
     {
         static readonly Regex SafeValName = new Regex("^[^\\\\/]{1,128}$", RegexOptions.Compiled);
         static readonly Regex SafePathVal = new Regex("^[A-Za-z0-9 .:_\\\\/\\-()+&']{1,260}$", RegexOptions.Compiled);
+        static readonly Regex SafeCoreParkingKey = new Regex(@"^SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\54533251-82be-4824-96c1-47b60b740d00\\0cc5b647-c1df-4637-891a-dec35c318583$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex SafeNicClassKey = new Regex(@"^SYSTEM\\CurrentControlSet\\Control\\Class\\\{4d36e972-e325-11ce-bfc1-08002be10318\}\\[0-9]{4}$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public static bool ValidateEntry(JournalEntry e, out string error)
         {
@@ -251,12 +253,19 @@ namespace Eve.Core
 
             if (e.OpKind == "NvapiDrs")
             {
-                if (!e.RuleId.Equals("gfx.nvidia_global_power_policy", StringComparison.OrdinalIgnoreCase) || !Eq(e.SubKey, "0x1057EB71"))
-                { error = "Unauthorized NVAPI DRS recovery target: " + e.RuleId; return false; }
-                int prevM, newM;
-                if (!int.TryParse(e.PreviousPlanGuid ?? "", out prevM) || !int.TryParse(e.NewPlanGuid ?? "", out newM) ||
-                    (prevM != 0 && prevM != 1 && prevM != 5) || (newM != 0 && newM != 1 && newM != 5))
-                { error = "Invalid NVAPI DRS power mode value in recovery entry."; return false; }
+                uint settingId = 0;
+                bool authorizedRule =
+                    (e.RuleId.Equals("gfx.nvidia_global_power_policy", StringComparison.OrdinalIgnoreCase) && Eq(e.SubKey, "0x1057EB71") && (settingId = NvidiaDrsApi.PREFERRED_PSTATE_ID) != 0) ||
+                    (e.RuleId.Equals("gfx.nvidia_shader_cache_size", StringComparison.OrdinalIgnoreCase) && Eq(e.SubKey, "0x10834FEE") && (settingId = NvidiaDrsApi.SHADER_CACHE_SIZE_ID) != 0) ||
+                    (e.RuleId.Equals("gfx.nvidia_low_latency_mode", StringComparison.OrdinalIgnoreCase) && Eq(e.SubKey, "0x00A879CF") && (settingId = NvidiaDrsApi.LOW_LATENCY_MODE_ID) != 0);
+                if (!authorizedRule)
+                { error = "Unauthorized NVAPI DRS recovery target: " + e.RuleId + " -> " + e.SubKey; return false; }
+                uint prevV, newV;
+                if (!uint.TryParse(e.PreviousPlanGuid ?? "", NumberStyles.Integer, CultureInfo.InvariantCulture, out prevV) ||
+                    !uint.TryParse(e.NewPlanGuid ?? "", NumberStyles.Integer, CultureInfo.InvariantCulture, out newV) ||
+                    !NvidiaDrsApi.IsAuthorizedSettingAndValue(settingId, prevV) ||
+                    !NvidiaDrsApi.IsAuthorizedSettingAndValue(settingId, newV))
+                { error = "Invalid NVAPI DRS setting value in recovery entry."; return false; }
                 return true;
             }
 
@@ -321,6 +330,24 @@ namespace Eve.Core
                     break;
                 case "debloat.background_diagtrack":
                     if (e.Hive == "HKLM" && Eq(e.SubKey, @"SYSTEM\CurrentControlSet\Services\DiagTrack") && Eq(e.ValueName, "Start")) return true;
+                    break;
+                case "cpu.core_parking_ac":
+                    if (e.Hive == "HKLM" && SafeCoreParkingKey.IsMatch(e.SubKey) && Eq(e.ValueName, "ACSettingIndex")) return true;
+                    break;
+                case "debloat.browser_background_mode":
+                    if (e.Hive == "HKCU" && Eq(e.ValueName, "BackgroundModeEnabled") &&
+                        (Eq(e.SubKey, @"SOFTWARE\Policies\Google\Chrome") ||
+                         Eq(e.SubKey, @"SOFTWARE\Policies\Microsoft\Edge") ||
+                         Eq(e.SubKey, @"SOFTWARE\Policies\BraveSoftware\Brave")))
+                        return true;
+                    break;
+                case "debloat.redundant_overlays":
+                    if (e.Hive == "HKCU" && Eq(e.SubKey, @"Software\Microsoft\GameBar") && Eq(e.ValueName, "UseNexusForGameBarEnabled")) return true;
+                    break;
+                case "net.adapter_power_saving":
+                    if (e.Hive == "HKLM" && SafeNicClassKey.IsMatch(e.SubKey) &&
+                        (Eq(e.ValueName, "*EEE") || Eq(e.ValueName, "EEELinkAdvertisement") || Eq(e.ValueName, "*RSS")))
+                        return true;
                     break;
             }
             error = "Unauthorized registry target in recovery journal (" + e.RuleId + " -> " + e.Hive + "\\" + e.SubKey + "\\" + e.ValueName + ").";
@@ -851,8 +878,17 @@ namespace Eve.Core
         static string Describe(JournalEntry e)
         {
             if (e.OpKind == "PowerPlan") return "Power plan";
-            if (e.OpKind == "NvapiDrs") return "NVIDIA DRS Power Mode";
+            if (e.OpKind == "NvapiDrs") return "NVIDIA DRS (" + e.SubKey + ")";
             return e.Hive + "\\" + e.SubKey + "\\" + e.ValueName;
+        }
+
+        static bool TryParseDrsSettingId(string hex, out uint id)
+        {
+            id = 0;
+            if (string.IsNullOrWhiteSpace(hex)) return false;
+            string s = hex.Trim();
+            if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) s = s.Substring(2);
+            return uint.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out id);
         }
 
         static string RestoreEntry(JournalEntry e, ISystemMutator inner)
@@ -861,16 +897,18 @@ namespace Eve.Core
             {
                 var drs = inner as INvidiaDrsMutator;
                 if (drs == null) { e.Error = "NVAPI DRS mutator is unavailable for restoration."; return "RollbackFailed"; }
-                int prevM = int.Parse(e.PreviousPlanGuid);
-                int newM = int.Parse(e.NewPlanGuid);
-                int curM;
-                if (!drs.TryGetGlobalPowerMode(out curM)) { e.Error = "Cannot read current NVIDIA DRS power mode."; return "RollbackFailed"; }
-                if (curM == prevM) return e.Status == "Pending" ? "NotApplied" : "RolledBack";
-                if (curM != newM) { e.Error = "NVIDIA DRS power mode was changed outside EVE; not overwritten."; return "Conflict"; }
+                uint settingId;
+                if (!TryParseDrsSettingId(e.SubKey, out settingId)) { e.Error = "Invalid NVAPI DRS setting ID: " + e.SubKey; return "RollbackFailed"; }
+                uint prevV = uint.Parse(e.PreviousPlanGuid, CultureInfo.InvariantCulture);
+                uint newV = uint.Parse(e.NewPlanGuid, CultureInfo.InvariantCulture);
+                uint curDrs;
+                if (!drs.TryGetGlobalSetting(settingId, out curDrs)) { e.Error = "Cannot read current NVIDIA DRS setting " + e.SubKey + "."; return "RollbackFailed"; }
+                if (curDrs == prevV) return e.Status == "Pending" ? "NotApplied" : "RolledBack";
+                if (curDrs != newV) { e.Error = "NVIDIA DRS setting " + e.SubKey + " was changed outside EVE; not overwritten."; return "Conflict"; }
                 string err;
-                if (!drs.SetGlobalPowerMode(prevM, false, out err)) { e.Error = "Could not restore NVIDIA DRS power mode: " + err; return "RollbackFailed"; }
-                int afterM;
-                if (!drs.TryGetGlobalPowerMode(out afterM) || afterM != prevM) { e.Error = "NVIDIA DRS readback did not match original mode."; return "RollbackFailed"; }
+                if (!drs.SetGlobalSetting(settingId, prevV, false, out err)) { e.Error = "Could not restore NVIDIA DRS setting " + e.SubKey + ": " + err; return "RollbackFailed"; }
+                uint afterDrs;
+                if (!drs.TryGetGlobalSetting(settingId, out afterDrs) || afterDrs != prevV) { e.Error = "NVIDIA DRS readback did not match original value."; return "RollbackFailed"; }
                 return "RolledBack";
             }
 
@@ -951,39 +989,51 @@ namespace Eve.Core
 
         public bool SetGlobalPowerMode(int mode, bool dryRun, out string error)
         {
+            return SetGlobalSetting(NvidiaDrsApi.PREFERRED_PSTATE_ID, unchecked((uint)mode), dryRun, out error);
+        }
+
+        public bool TryGetGlobalSetting(uint settingId, out uint value)
+        {
+            value = 0;
+            var drs = Inner as INvidiaDrsMutator;
+            return drs != null && drs.TryGetGlobalSetting(settingId, out value);
+        }
+
+        public bool SetGlobalSetting(uint settingId, uint value, bool dryRun, out string error)
+        {
             var drs = Inner as INvidiaDrsMutator;
             if (drs == null) { error = "NVAPI DRS mutator unavailable on this provider."; return false; }
-            if (dryRun) return drs.SetGlobalPowerMode(mode, true, out error);
+            if (dryRun) return drs.SetGlobalSetting(settingId, value, true, out error);
             var session = RequireSession();
-            int prev;
-            if (!drs.TryGetGlobalPowerMode(out prev))
+            uint prev;
+            if (!drs.TryGetGlobalSetting(settingId, out prev))
             {
-                error = "Cannot determine original NVIDIA DRS power mode; refusing unjournaled write.";
+                error = string.Format("Cannot determine original NVIDIA DRS setting 0x{0:X8}; refusing unjournaled write.", settingId);
                 return false;
             }
-            if (prev == mode) { error = ""; return true; }
+            if (prev == value) { error = ""; return true; }
             var entry = new JournalEntry
             {
                 RuleId = CurrentRuleId ?? "",
                 OpKind = "NvapiDrs",
-                SubKey = "0x1057EB71",
+                SubKey = string.Format("0x{0:X8}", settingId),
                 PreviousPlanGuid = prev.ToString(CultureInfo.InvariantCulture),
-                NewPlanGuid = mode.ToString(CultureInfo.InvariantCulture)
+                NewPlanGuid = value.ToString(CultureInfo.InvariantCulture)
             };
             session.Append(entry);
             bool ok;
-            try { ok = drs.SetGlobalPowerMode(mode, false, out error); }
+            try { ok = drs.SetGlobalSetting(settingId, value, false, out error); }
             catch
             {
-                int cur;
-                entry.Status = (drs.TryGetGlobalPowerMode(out cur) && cur == prev) ? "NotApplied" : "Applied";
+                uint cur;
+                entry.Status = (drs.TryGetGlobalSetting(settingId, out cur) && cur == prev) ? "NotApplied" : "Applied";
                 try { session.Persist(); } catch { }
                 throw;
             }
             if (!ok)
             {
-                int cur;
-                entry.Status = (drs.TryGetGlobalPowerMode(out cur) && cur == prev) ? "NotApplied" : "Applied";
+                uint cur;
+                entry.Status = (drs.TryGetGlobalSetting(settingId, out cur) && cur == prev) ? "NotApplied" : "Applied";
                 try { session.Persist(); } catch { }
                 return false;
             }
