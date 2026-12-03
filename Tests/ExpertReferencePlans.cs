@@ -55,8 +55,8 @@ namespace Eve.Tests
                     Displays = new List<DisplayDeviceInfo> { new DisplayDeviceInfo { Name = "DP-1", Width = 2560, Height = 1440, RefreshHz = 240, IsPrimary = true, VrrSupported = true } },
                     Drives = new List<StorageInfo> { new StorageInfo { DriveLetter = "C", MediaType = "SSD", BusType = "NVMe", SizeGB = 2000, FreeGB = 900 } },
                     DiscoveredGameExes = new List<string> { @"C:\Games\cs2.exe", @"C:\Games\GTA5.exe" },
-                    ObsConfig = new ObsConfigInfo { IsInstalled = true, ProfileName = "Streaming", BasicIniPath = fakeObsIni, Encoder = "obs_x264", Preset = "veryfast", RateControl = "CQP" },
-                    RunningProcesses = new List<string> { "obs64", "Discord" },
+                    ObsConfig = new ObsConfigInfo { IsInstalled = true, ProfileName = "Streaming", BasicIniPath = fakeObsIni, OutputMode = "Advanced", EncoderKeyName = "RecEncoder", Encoder = "obs_x264", Preset = "veryfast", RateControl = "CQP" },
+                    RunningProcesses = new List<string> { "Discord" }, // OBS closed so basic.ini edit is safe from live-exit overwrite
                     Os = new OsInfo
                     {
                         ProductName = "Windows 11", BuildNumber = 26100, ActivePowerPlanName = "Balanced", ActivePowerPlanGuid = balGuid,
@@ -157,9 +157,10 @@ namespace Eve.Tests
                     Networks = new List<NetworkInfo> { new NetworkInfo { Name = "Ethernet", IsEthernet = true, LinkSpeed = "2.5 Gbps", RegistrySubKey = nicKey, EeeValidated = false, RssValidated = false, EeeEnabled = true, RssEnabled = false } },
                     TopMemoryProcesses = new List<ProcessMemoryGroup>
                     {
-                        new ProcessMemoryGroup { ProcessName = "chrome", InstanceCount = 14, TotalWorkingSetMB = 1850 },
-                        new ProcessMemoryGroup { ProcessName = "obs64", InstanceCount = 1, TotalWorkingSetMB = 620 },
-                        new ProcessMemoryGroup { ProcessName = "Discord", InstanceCount = 4, TotalWorkingSetMB = 480 }
+                        new ProcessMemoryGroup { ProcessName = "chrome", InstanceCount = 14, TotalWorkingSetMB = 1850, CpuPct = 11.4, IsForeground = false },
+                        new ProcessMemoryGroup { ProcessName = "brave", InstanceCount = 6, TotalWorkingSetMB = 1400, CpuPct = 0.2, IsForeground = false },
+                        new ProcessMemoryGroup { ProcessName = "obs64", InstanceCount = 1, TotalWorkingSetMB = 620, CpuPct = 8.0, IsForeground = false },
+                        new ProcessMemoryGroup { ProcessName = "Discord", InstanceCount = 4, TotalWorkingSetMB = 480, CpuPct = 4.5, IsForeground = false }
                     },
                     Os = new OsInfo { ProductName = "Windows 11", BuildNumber = 26100, ActivePowerPlanName = "Balanced", ActivePowerPlanGuid = balGuid, AcCoreParkingMinPct = 10, GameModeEnabled = true }
                 };
@@ -168,17 +169,17 @@ namespace Eve.Tests
                 var fixIds = rep.Evaluations.Where(e => e.IsApplicable && !e.AlreadyOptimal).Select(e => e.Meta.Id).ToList();
                 var procFindings = ProcessOptimizer.AnalyzeContention(cap);
                 bool chromeEco = procFindings.Any(f => f.ProcessName == "chrome" && f.EligibleForEcoQos && !f.IsProtectedUserWorkload);
+                bool braveIdleNotThrottled = procFindings.Any(f => f.ProcessName == "brave" && !f.EligibleForEcoQos && f.Role == ProcessContentionRole.IdleBackground);
                 bool obsProt = procFindings.Any(f => f.ProcessName == "obs64" && f.IsProtectedUserWorkload && !f.EligibleForEcoQos);
                 bool discordProt = procFindings.Any(f => f.ProcessName == "Discord" && f.IsProtectedUserWorkload && !f.EligibleForEcoQos);
 
                 assert(!fixIds.Contains("cpu.core_parking_ac") && !fixIds.Contains("net.adapter_power_saving") &&
-                       !fixIds.Contains("gfx.nvidia_shader_cache_size") && chromeEco && obsProt && discordProt,
-                    "E3. Hybrid Intel + unvalidated NIC + 0 games: refuses unsafe/unjustified tweaks and protects OBS/Discord in ProcessOptimizer",
+                       !fixIds.Contains("gfx.nvidia_shader_cache_size") && chromeEco && braveIdleNotThrottled && obsProt && discordProt,
+                    "E3. Hybrid Intel + unvalidated NIC + 0 games + CPU-only EcoQoS: ignores idle RAM-only brave, flags active CPU chrome, protects OBS/Discord",
                     "Fixes=" + string.Join(",", fixIds.ToArray()));
             }
 
-            // E4: Audited Intervention Accuracy & Natural-Language Outcome Grouping
-            // Confirms UseNexusForGameBarEnabled makes ZERO false DXGI overlay-hook claims and every fix maps to a clean OutcomeGroup.
+            // E4: Audited Accuracy, Intentional FPS Cap Respect, & Valorant vs UE5 Distinction
             {
                 var rules = RuleLibrary.CreateAll();
                 var gb = rules.First(r => r.Meta.Id == "debloat.redundant_overlays");
@@ -186,9 +187,31 @@ namespace Eve.Tests
                                 gb.Meta.Summary.IndexOf("reduces DXGI", StringComparison.OrdinalIgnoreCase) < 0 &&
                                 gb.Meta.WhyItMatters.IndexOf("does not remove DXGI", StringComparison.OrdinalIgnoreCase) >= 0;
                 bool allGrouped = rules.All(r => !string.IsNullOrWhiteSpace(r.Meta.OutcomeGroup));
-                assert(honestGb && allGrouped,
-                    "E4. Audited accuracy & outcome grouping: Game Bar controller rule is technically honest and all rules carry natural-language OutcomeGroups",
-                    "HonestGb=" + honestGb + ", AllGrouped=" + allGrouped);
+
+                var gameCap = new SystemCapabilities
+                {
+                    DiscoveredGameExes = new List<string> { @"C:\Games\VALORANT-Win64-Shipping.exe", @"C:\Games\BlackMythWukong-Win64-Shipping.exe" },
+                    Displays = new List<DisplayDeviceInfo> { new DisplayDeviceInfo { Width = 2560, Height = 1440, RefreshHz = 240, IsPrimary = true, VrrSupported = true } }
+                };
+                var wcs = WorkloadClassifier.Classify(gameCap);
+                var val = wcs.FirstOrDefault(w => w.ExecutableName == "VALORANT-Win64-Shipping.exe");
+                var ue5 = wcs.FirstOrDefault(w => w.ExecutableName == "BlackMythWukong-Win64-Shipping.exe");
+                bool distinguishesGames = val != null && ue5 != null &&
+                                          val.EngineClass == "CompetitiveEsports" && val.BottleneckTendency == "CpuSensitive" &&
+                                          ue5.EngineClass == "UnrealEngine5" && ue5.BottleneckTendency == "GpuSensitive";
+
+                // Intentional 60 FPS cap (tight 0.25ms stddev) on 240Hz monitor must NOT be flagged as CpuBottleneck!
+                var capModel = new SystemIntelligenceModel { Capabilities = gameCap };
+                capModel.WorkloadSessions.Add(new WorkloadCaptureSession
+                {
+                    ProcessName = "eldenring.exe", AvgFps = 60.0, Low1PctFps = 58.5, FrameTimeStdDevMs = 0.25, StallCount33Ms = 0, GpuBoundPct = 42.0, IsValidForComparison = true
+                });
+                var diags = PerformanceDiagnosisEngine.Diagnose(capModel);
+                bool respectsCap = !diags.Any(d => d.Kind == PerformanceProblemKind.CpuBottleneck || d.Kind == PerformanceProblemKind.LowSustainedFps);
+
+                assert(honestGb && allGrouped && distinguishesGames && respectsCap,
+                    "E4. Audited accuracy, Valorant vs UE5 distinction, and intentional 60 FPS cap respect verified",
+                    string.Format("HonestGb={0}, Grouped={1}, ValVsUE5={2}, CapRespect={3}", honestGb, allGrouped, distinguishesGames, respectsCap));
             }
         }
     }

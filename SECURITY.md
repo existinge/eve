@@ -34,11 +34,24 @@ EVE does **not** fabricate or display unearned badges. Current status of externa
 
 | Program | Current Status | Repository Readiness | Owner Action Required |
 | :--- | :--- | :--- | :--- |
-| **GitHub Build Provenance Attestations** | Configured in CI | `.github/workflows/ci-release.yml` ready | Verify workflow run on next push/tag |
+| **GitHub Build Provenance Attestations** | Active in CI | `.github/workflows/ci-release.yml` passing green on `main` | Verify on tagged releases via `gh attestation verify` |
+| **OpenSSF Scorecard** | Active & Published (`5.5/10`) | `.github/workflows/scorecard.yml` (`v2.6.0` SHA-pinned, `publish_results: true`); 10/10 on `Pinned-Dependencies`, `Token-Permissions`, `Dependency-Update-Tool`, `Dangerous-Workflow`, `Binary-Artifacts`, `Vulnerabilities`, `License` | Enable GitHub branch protection on `main` and PR reviews |
 | **OpenSSF Best Practices Badge** | Not yet enrolled | `SECURITY.md`, automated tests, reproducible build ready | Register repository at `bestpractices.dev` |
-| **OpenSSF Scorecard** | Not yet enabled | Least-privilege workflow permissions configured | Enable Scorecard GitHub Action / branch protection |
-| **SignPath Foundation (Free OSS Authenticode Signing)** | Not yet applied | Public OSS repo, reproducible CI build, clear security policy | Submit project application at `signpath.org` after initial tagged release |
+| **SignPath Foundation (Free OSS Authenticode Signing)** | Not yet applied | Public OSS repo, reproducible CI build, `docs/SIGNPATH-APPLICATION.md` ready | Submit project application at `signpath.org` after initial tagged release |
+
+> **Trust Scope Distinction:** Software supply-chain trust (CI attestations, OpenSSF Scorecard, checksums, and future Authenticode signing) verifies binary integrity and build provenance — it does **not** by itself prove that a specific tuning intervention improves performance on a given PC. Intervention safety and effectiveness are established separately by EVE's write-ahead rollback journals and empirical measurements.
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `main` / `v3.x-alpha` | Yes |
+| `< 3.0` | No |
 
 ## Reporting a Vulnerability
 
-If you discover a security issue, privilege-escalation vector, or rollback bug, please open a private security advisory on GitHub or report it directly to the repository maintainer with reproduction steps.
+Please report security issues, privilege-escalation vectors, manifest/journal bypasses, or rollback defects privately via GitHub Security Advisories:
+
+- **Private Advisory URL:** https://github.com/existinge/eve/security/advisories/new
+- **Response Target:** Initial acknowledgement within 72 hours; coordinated disclosure after a fix is verified and released.
+- Please include reproduction steps, Windows version/build, and whether the issue occurred elevated or non-elevated.

@@ -2848,11 +2848,11 @@ namespace Eve.Core
                 OutcomeGroup = "Reduce unnecessary graphics overhead",
                 Title = "Switch OBS Studio from CPU x264 to hardware NVENC",
                 VerifiedConditionTitle = "OBS Studio uses hardware video encoding",
-                Summary = "Your active OBS Studio profile uses software CPU x264 encoding despite having a discrete NVIDIA GPU with dedicated NVENC silicon. Switching to hardware NVENC eliminates severe CPU frame-time contention while preserving your recording quality settings.",
+                Summary = "Your active OBS Studio profile uses software CPU x264 encoding despite having an NVENC-capable NVIDIA GPU. Switching to hardware NVENC eliminates CPU thread contention; review a short test recording because x264 and NVENC use different quality scales.",
                 WhyItMatters = "Software x264 competes directly with games for CPU threads and L3 cache, causing heavy 1% low drops. Dedicated NVENC hardware runs off the 3D shader core path.",
-                TechnicalDetail = "Reversibly updates RecEncoder (or SimpleOutputRecEncoder) in %APPDATA%\\obs-studio\\basic\\profiles\\<active>\\basic.ini to jim_nvenc. Write-ahead journal records exact prior value for 1-click Undo.",
+                TechnicalDetail = "Validates OutputMode (Simple->nvenc, Advanced->jim_nvenc) and GPU NVENC support, refuses to edit while obs64/obs32 is running (prevents OBS overwrite on exit), and journals exact prior basic.ini key for Undo.",
                 ExpectedBenefit = "Substantially lower CPU utilization and smoother game frame pacing while recording or clipping.",
-                Tradeoff = "0-UAC; preserves rate control & bitrate/CQP; takes effect on next OBS start/reload; reversible via Undo.",
+                Tradeoff = "0-UAC; preserves compatible config parameters (not bit-identical x264 quality — verify a short test recording); requires OBS to be closed before applying; reversible via Undo.",
                 Class = InterventionClass.Optional,
                 Risk = RiskLevel.Low,
                 Evidence = EvidenceQuality.High,
@@ -2871,13 +2871,20 @@ namespace Eve.Core
                 reason = "OBS Studio profile not detected.";
                 return false;
             }
-            if (gpu == null || gpu.IsIntegrated || !string.Equals(gpu.Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase))
+            if (gpu == null || !gpu.SupportsNvenc)
             {
-                reason = "Executable OBS NVENC switch applies to discrete NVIDIA GPUs.";
+                reason = "Executable OBS NVENC switch requires a discrete NVIDIA GPU with hardware NVENC support.";
                 return false;
             }
-            reason = "OBS Studio profile detected on discrete NVIDIA GPU.";
+            reason = "OBS Studio profile detected on NVENC-capable discrete NVIDIA GPU.";
             return true;
+        }
+
+        static bool IsObsRunning(SystemCapabilities cap)
+        {
+            return cap != null && cap.RunningProcesses != null && cap.RunningProcesses.Any(p =>
+                string.Equals(p, "obs64", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p, "obs32", StringComparison.OrdinalIgnoreCase));
         }
 
         public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
@@ -2886,21 +2893,31 @@ namespace Eve.Core
             bool app = IsApplicable(model, out reason);
             var obs = app ? model.Capabilities.ObsConfig : null;
             bool usesX264 = obs != null && !string.IsNullOrEmpty(obs.Encoder) && obs.Encoder.IndexOf("x264", StringComparison.OrdinalIgnoreCase) >= 0;
-            bool canWrite = usesX264 && !string.IsNullOrEmpty(obs.BasicIniPath);
+            bool obsRunning = IsObsRunning(model.Capabilities);
+            bool canWrite = usesX264 && !string.IsNullOrEmpty(obs.BasicIniPath) && !obsRunning;
+            string targetEnc = (obs != null && obs.OutputMode.Equals("Simple", StringComparison.OrdinalIgnoreCase)) ? "nvenc" : "jim_nvenc";
             return new RuleEvaluation
             {
                 Meta = Meta, IsApplicable = app, ApplicabilityReason = reason, AlreadyOptimal = !usesX264,
                 CheckOutcome = !app ? CheckOutcome.Passed : (canWrite ? CheckOutcome.FixAvailable : (usesX264 ? CheckOutcome.Investigate : CheckOutcome.Passed)),
-                MetricBadge = usesX264 ? ("OBS: " + obs.Encoder) : ("OBS: " + (obs != null ? obs.Encoder : "OK")),
+                MetricBadge = usesX264 ? (obsRunning ? "OBS running (close to apply)" : ("OBS: " + obs.Encoder)) : ("OBS: " + (obs != null ? obs.Encoder : "OK")),
                 ExcludedByUser = excludedByUser,
-                CurrentStateSummary = obs != null ? ("OBS encoder: " + obs.Encoder + " (" + obs.Preset + ", " + obs.RateControl + ")") : reason,
-                PlannedActionSummary = canWrite ? "Switch OBS profile encoder to hardware jim_nvenc (preserves quality target; reversible via Undo)" : (usesX264 ? "Switch OBS encoder to NVENC in OBS Settings -> Output" : "OBS already uses hardware encoding")
+                CurrentStateSummary = obs != null ? ("OBS encoder: " + obs.Encoder + " (Mode: " + obs.OutputMode + ", " + obs.Preset + ", " + obs.RateControl + ")") : reason,
+                PlannedActionSummary = canWrite
+                    ? ("Switch OBS " + obs.OutputMode + " profile encoder to hardware " + targetEnc + " (verify visual quality on a short test clip; reversible via Undo)")
+                    : (usesX264 && obsRunning ? "Close OBS Studio first so live shutdown does not overwrite basic.ini, then apply hardware NVENC" : (usesX264 ? "Switch OBS encoder to NVENC in OBS Settings -> Output" : "OBS already uses hardware encoding"))
             };
         }
 
         public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
         {
             var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            if (IsObsRunning(model.Capabilities))
+            {
+                res.Success = false;
+                res.Message = "OBS Studio is currently running; refusing to edit basic.ini while live to avoid OBS overwriting changes on exit.";
+                return res;
+            }
             var cfg = mutator as IAppConfigMutator;
             var obs = model.Capabilities != null ? model.Capabilities.ObsConfig : null;
             if (cfg == null || obs == null || string.IsNullOrEmpty(obs.BasicIniPath))
@@ -2909,23 +2926,24 @@ namespace Eve.Core
                 res.Message = "OBS profile path or config mutator unavailable.";
                 return res;
             }
-            string key = "RecEncoder";
+            string targetEnc = obs.OutputMode.Equals("Simple", StringComparison.OrdinalIgnoreCase) ? "nvenc" : "jim_nvenc";
+            string key = !string.IsNullOrEmpty(obs.EncoderKeyName) ? obs.EncoderKeyName : (obs.OutputMode.Equals("Simple", StringComparison.OrdinalIgnoreCase) ? "SimpleOutputRecEncoder" : "RecEncoder");
             string cur;
             if (!cfg.TryReadObsKey(obs.BasicIniPath, key, out cur))
             {
-                key = "SimpleOutputRecEncoder";
+                key = key == "RecEncoder" ? "SimpleOutputRecEncoder" : "RecEncoder";
                 if (!cfg.TryReadObsKey(obs.BasicIniPath, key, out cur))
                 {
                     res.Success = false;
-                    res.Message = "Could not locate RecEncoder or SimpleOutputRecEncoder in OBS basic.ini.";
+                    res.Message = "Could not locate active encoder key in OBS basic.ini.";
                     return res;
                 }
             }
             string err;
-            bool ok = cfg.WriteObsKey(obs.BasicIniPath, key, "jim_nvenc", dryRun, out err);
+            bool ok = cfg.WriteObsKey(obs.BasicIniPath, key, targetEnc, dryRun, out err);
             res.Success = ok;
             res.Message = ok
-                ? (dryRun ? "[Dry-Run] Would switch OBS " + key + " from " + cur + " to jim_nvenc." : "Switched OBS " + key + " from " + cur + " to jim_nvenc (reversible via Undo).")
+                ? (dryRun ? "[Dry-Run] Would switch OBS " + key + " from " + cur + " to " + targetEnc + "." : "Switched OBS " + key + " from " + cur + " to " + targetEnc + " (verify test recording quality; reversible via Undo).")
                 : ("Failed: " + err);
             res.Verification = ok && !dryRun ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.NotRun;
             return res;

@@ -722,24 +722,46 @@ namespace Eve.Core
                 string ini = iniFiles[0];
                 obs.BasicIniPath = ini;
                 obs.ProfileName = Path.GetFileName(Path.GetDirectoryName(ini));
+                string curSec = "";
+                string simpleEnc = "", simpleKey = "";
+                string advEnc = "", advKey = "";
                 foreach (var rawLine in File.ReadAllLines(ini))
                 {
                     string line = rawLine.Trim();
+                    if (line.StartsWith("[") && line.EndsWith("]"))
+                    {
+                        curSec = line.Substring(1, line.Length - 2).Trim();
+                        continue;
+                    }
                     int eq = line.IndexOf('=');
                     if (eq <= 0) continue;
                     string key = line.Substring(0, eq).Trim();
                     string val = line.Substring(eq + 1).Trim();
-                    if (key.Equals("Mode", StringComparison.OrdinalIgnoreCase) && (val.Equals("Simple", StringComparison.OrdinalIgnoreCase) || val.Equals("Advanced", StringComparison.OrdinalIgnoreCase)))
+                    if (curSec.Equals("Output", StringComparison.OrdinalIgnoreCase) && key.Equals("Mode", StringComparison.OrdinalIgnoreCase))
                         obs.OutputMode = val;
-                    else if (key.Equals("RecEncoder", StringComparison.OrdinalIgnoreCase) || key.Equals("SimpleOutputRecEncoder", StringComparison.OrdinalIgnoreCase) || key.Equals("StreamEncoder", StringComparison.OrdinalIgnoreCase))
+                    else if (curSec.Equals("SimpleOutput", StringComparison.OrdinalIgnoreCase) && (key.Equals("RecEncoder", StringComparison.OrdinalIgnoreCase) || key.Equals("SimpleOutputRecEncoder", StringComparison.OrdinalIgnoreCase) || key.Equals("StreamEncoder", StringComparison.OrdinalIgnoreCase)))
                     {
-                        if (obs.Encoder == "Unknown" || key.Equals("RecEncoder", StringComparison.OrdinalIgnoreCase)) obs.Encoder = val;
+                        if (string.IsNullOrEmpty(simpleEnc) || key.IndexOf("RecEncoder", StringComparison.OrdinalIgnoreCase) >= 0)
+                        { simpleEnc = val; simpleKey = key; }
+                    }
+                    else if (curSec.Equals("AdvOut", StringComparison.OrdinalIgnoreCase) && (key.Equals("RecEncoder", StringComparison.OrdinalIgnoreCase) || key.Equals("Encoder", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (string.IsNullOrEmpty(advEnc) || key.Equals("RecEncoder", StringComparison.OrdinalIgnoreCase))
+                        { advEnc = val; advKey = key; }
                     }
                     else if (key.Equals("RecRB", StringComparison.OrdinalIgnoreCase))
                     {
                         obs.ReplayBufferEnabled = val.Equals("true", StringComparison.OrdinalIgnoreCase);
                     }
                 }
+                if (obs.OutputMode.Equals("Advanced", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(advEnc))
+                { obs.Encoder = advEnc; obs.EncoderSection = "AdvOut"; obs.EncoderKeyName = advKey; }
+                else if (obs.OutputMode.Equals("Simple", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(simpleEnc))
+                { obs.Encoder = simpleEnc; obs.EncoderSection = "SimpleOutput"; obs.EncoderKeyName = simpleKey; }
+                else if (!string.IsNullOrEmpty(advEnc))
+                { obs.Encoder = advEnc; obs.EncoderSection = "AdvOut"; obs.EncoderKeyName = advKey; }
+                else if (!string.IsNullOrEmpty(simpleEnc))
+                { obs.Encoder = simpleEnc; obs.EncoderSection = "SimpleOutput"; obs.EncoderKeyName = simpleKey; }
 
                 // Also check recordEncoder.json if present for NVENC preset / rate_control / lookahead
                 string encJson = Path.Combine(Path.GetDirectoryName(ini), "recordEncoder.json");

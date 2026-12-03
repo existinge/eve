@@ -15,6 +15,7 @@
   <img src="https://img.shields.io/badge/Dependencies-Zero%20External%20SDKs-147D65?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/Release-v3.2.0--alpha-315CC2?style=flat-square" alt="v3.2.0-alpha" />
   <img src="https://img.shields.io/badge/License-MIT-596674?style=flat-square" alt="MIT License" />
+  <a href="https://scorecard.dev/viewer/?uri=github.com/existinge/eve"><img src="https://api.securityscorecards.dev/projects/github.com/existinge/eve/badge?style=flat-square" alt="OpenSSF Scorecard" /></a>
 </p>
 
 ---

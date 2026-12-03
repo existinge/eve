@@ -19,12 +19,20 @@ namespace Eve.Core
         SlowAppResponsiveness
     }
 
+    // Replaces uncalibrated arbitrary confidence constants with honest evidence tiers.
+    public enum DiagnosisEvidenceLevel
+    {
+        Hypothesis,            // Plausible based on static hardware/config; not yet empirically confirmed
+        SupportedExplanation,  // Multiple cross-component signals align
+        ConfirmedLimitation    // Directly measured under active workload telemetry
+    }
+
     public class PerformanceProblemDiagnosis
     {
         public PerformanceProblemKind Kind;
         public string Title = "";
         public string Severity = "Moderate"; // Info | Moderate | High
-        public double Confidence = 0.5;
+        public DiagnosisEvidenceLevel EvidenceLevel = DiagnosisEvidenceLevel.Hypothesis;
         public bool UnresolvedDespiteDefaults = false;
         public List<string> Symptoms = new List<string>();
         public List<string> CausalChain = new List<string>();
@@ -37,21 +45,25 @@ namespace Eve.Core
     {
         public string ExecutableName = "";
         public string DisplayName = "";
+        public string EngineClass = "General";           // CompetitiveEsports | UnrealEngine5 | HeavyAAA | General
         public string RenderingApi = "Unknown";          // DX9 | DX11 | DX12 | Vulkan | Unknown
         public bool? NativeReflexSupported = null;
         public string BottleneckTendency = "Balanced";   // CpuSensitive | GpuSensitive | Balanced
         public int TargetRefreshHz = 60;
         public bool DisplayVrrSupported = false;
         public string RecommendedPerAppActions = "";
+        public string QualityTradeoffGuidance = "";      // Explicit choices when target FPS exceeds hardware without quality reduction
     }
 
     // Derives workload-hardware relationships dynamically without static optimization profiles.
+    // Distinguishes CPU-limited competitive titles (e.g. Valorant, CS2) from GPU-heavy Unreal Engine 5 / AAA workloads.
     public static class WorkloadClassifier
     {
         struct KnownTitle
         {
             public string Exe;
             public string Name;
+            public string Engine;
             public string Api;
             public bool? Reflex;
             public string Tendency;
@@ -59,22 +71,27 @@ namespace Eve.Core
 
         static readonly KnownTitle[] KnownTitles = new[]
         {
-            new KnownTitle { Exe = "cs2.exe", Name = "Counter-Strike 2", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
-            new KnownTitle { Exe = "VALORANT-Win64-Shipping.exe", Name = "VALORANT", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
-            new KnownTitle { Exe = "Overwatch.exe", Name = "Overwatch 2", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
-            new KnownTitle { Exe = "r5apex.exe", Name = "Apex Legends", Api = "DX11", Reflex = true, Tendency = "Balanced" },
-            new KnownTitle { Exe = "FortniteClient-Win64-Shipping.exe", Name = "Fortnite", Api = "DX12", Reflex = true, Tendency = "CpuSensitive" },
-            new KnownTitle { Exe = "Cyberpunk2077.exe", Name = "Cyberpunk 2077", Api = "DX12", Reflex = true, Tendency = "GpuSensitive" },
-            new KnownTitle { Exe = "eldenring.exe", Name = "Elden Ring", Api = "DX12", Reflex = false, Tendency = "Balanced" },
-            new KnownTitle { Exe = "GTA5.exe", Name = "Grand Theft Auto V", Api = "DX11", Reflex = false, Tendency = "Balanced" },
-            new KnownTitle { Exe = "dota2.exe", Name = "Dota 2", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
-            new KnownTitle { Exe = "League of Legends.exe", Name = "League of Legends", Api = "DX11", Reflex = false, Tendency = "CpuSensitive" },
-            new KnownTitle { Exe = "RocketLeague.exe", Name = "Rocket League", Api = "DX11", Reflex = false, Tendency = "CpuSensitive" },
-            new KnownTitle { Exe = "EscapeFromTarkov.exe", Name = "Escape from Tarkov", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
-            new KnownTitle { Exe = "TslGame.exe", Name = "PUBG", Api = "DX11", Reflex = false, Tendency = "Balanced" },
-            new KnownTitle { Exe = "RainbowSix.exe", Name = "Rainbow Six Siege", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
-            new KnownTitle { Exe = "bg3.exe", Name = "Baldur's Gate 3", Api = "Vulkan", Reflex = false, Tendency = "CpuSensitive" },
-            new KnownTitle { Exe = "bg3_dx11.exe", Name = "Baldur's Gate 3 (DX11)", Api = "DX11", Reflex = false, Tendency = "CpuSensitive" }
+            new KnownTitle { Exe = "cs2.exe", Name = "Counter-Strike 2", Engine = "CompetitiveEsports", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
+            new KnownTitle { Exe = "VALORANT-Win64-Shipping.exe", Name = "VALORANT", Engine = "CompetitiveEsports", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
+            new KnownTitle { Exe = "Overwatch.exe", Name = "Overwatch 2", Engine = "CompetitiveEsports", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
+            new KnownTitle { Exe = "r5apex.exe", Name = "Apex Legends", Engine = "CompetitiveEsports", Api = "DX11", Reflex = true, Tendency = "Balanced" },
+            new KnownTitle { Exe = "FortniteClient-Win64-Shipping.exe", Name = "Fortnite", Engine = "UnrealEngine5", Api = "DX12", Reflex = true, Tendency = "CpuSensitive" },
+            new KnownTitle { Exe = "Cyberpunk2077.exe", Name = "Cyberpunk 2077", Engine = "HeavyAAA", Api = "DX12", Reflex = true, Tendency = "GpuSensitive" },
+            new KnownTitle { Exe = "AlanWake2.exe", Name = "Alan Wake 2", Engine = "HeavyAAA", Api = "DX12", Reflex = true, Tendency = "GpuSensitive" },
+            new KnownTitle { Exe = "BlackMythWukong-Win64-Shipping.exe", Name = "Black Myth: Wukong", Engine = "UnrealEngine5", Api = "DX12", Reflex = true, Tendency = "GpuSensitive" },
+            new KnownTitle { Exe = "Remnant2-Win64-Shipping.exe", Name = "Remnant 2", Engine = "UnrealEngine5", Api = "DX12", Reflex = true, Tendency = "GpuSensitive" },
+            new KnownTitle { Exe = "Stalker2-Win64-Shipping.exe", Name = "S.T.A.L.K.E.R. 2", Engine = "UnrealEngine5", Api = "DX12", Reflex = true, Tendency = "GpuSensitive" },
+            new KnownTitle { Exe = "SilentHill2-Win64-Shipping.exe", Name = "Silent Hill 2", Engine = "UnrealEngine5", Api = "DX12", Reflex = true, Tendency = "GpuSensitive" },
+            new KnownTitle { Exe = "eldenring.exe", Name = "Elden Ring", Engine = "HeavyAAA", Api = "DX12", Reflex = false, Tendency = "Balanced" },
+            new KnownTitle { Exe = "GTA5.exe", Name = "Grand Theft Auto V", Engine = "HeavyAAA", Api = "DX11", Reflex = false, Tendency = "Balanced" },
+            new KnownTitle { Exe = "dota2.exe", Name = "Dota 2", Engine = "CompetitiveEsports", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
+            new KnownTitle { Exe = "League of Legends.exe", Name = "League of Legends", Engine = "CompetitiveEsports", Api = "DX11", Reflex = false, Tendency = "CpuSensitive" },
+            new KnownTitle { Exe = "RocketLeague.exe", Name = "Rocket League", Engine = "CompetitiveEsports", Api = "DX11", Reflex = false, Tendency = "CpuSensitive" },
+            new KnownTitle { Exe = "EscapeFromTarkov.exe", Name = "Escape from Tarkov", Engine = "HeavyAAA", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
+            new KnownTitle { Exe = "TslGame.exe", Name = "PUBG", Engine = "CompetitiveEsports", Api = "DX11", Reflex = false, Tendency = "Balanced" },
+            new KnownTitle { Exe = "RainbowSix.exe", Name = "Rainbow Six Siege", Engine = "CompetitiveEsports", Api = "DX11", Reflex = true, Tendency = "CpuSensitive" },
+            new KnownTitle { Exe = "bg3.exe", Name = "Baldur's Gate 3", Engine = "HeavyAAA", Api = "Vulkan", Reflex = false, Tendency = "CpuSensitive" },
+            new KnownTitle { Exe = "bg3_dx11.exe", Name = "Baldur's Gate 3 (DX11)", Engine = "HeavyAAA", Api = "DX11", Reflex = false, Tendency = "CpuSensitive" }
         };
 
         public static List<WorkloadCharacteristic> Classify(SystemCapabilities cap)
@@ -116,6 +133,7 @@ namespace Eve.Core
                 {
                     ExecutableName = exe,
                     DisplayName = !string.IsNullOrEmpty(known.Name) ? known.Name : exe,
+                    EngineClass = !string.IsNullOrEmpty(known.Engine) ? known.Engine : "General",
                     RenderingApi = !string.IsNullOrEmpty(known.Api) ? known.Api : "Unknown",
                     NativeReflexSupported = !string.IsNullOrEmpty(known.Exe) ? known.Reflex : null,
                     BottleneckTendency = !string.IsNullOrEmpty(known.Tendency) ? known.Tendency : "Balanced",
@@ -131,6 +149,14 @@ namespace Eve.Core
                 if (vrr && hz >= 120)
                     actions.Add("Optional VRR frame cap (" + (hz - 3) + " FPS)");
                 wc.RecommendedPerAppActions = string.Join("; ", actions.ToArray());
+
+                if (wc.EngineClass == "UnrealEngine5" || wc.BottleneckTendency == "GpuSensitive")
+                    wc.QualityTradeoffGuidance = "GPU/shader-heavy title: if FPS is below your target even after OS/driver tuning, use in-game DLSS/FSR/XeSS Quality or lower Lumen/Ray Tracing rather than expecting OS tweaks to raise peak FPS.";
+                else if (wc.EngineClass == "CompetitiveEsports")
+                    wc.QualityTradeoffGuidance = "CPU & latency-sensitive title: prioritize background CPU contention removal, native Reflex, and consistent 1% lows over lowering GPU settings.";
+                else
+                    wc.QualityTradeoffGuidance = "Verify whether CPU or GPU is the active bottleneck via PresentMon before making quality tradeoffs.";
+
                 list.Add(wc);
             }
             return list;
@@ -138,9 +164,21 @@ namespace Eve.Core
     }
 
     // Performance-problem-driven causal reasoning engine across 11 concrete performance problems.
-    // A subsystem's settings matching expected defaults NEVER terminates investigation of an unresolved limitation.
+    // Distinguishes Hypothesis vs SupportedExplanation vs ConfirmedLimitation (no arbitrary probabilities).
+    // Respects intentional FPS limits and never confuses shared GPU memory allocation with confirmed VRAM eviction.
     public static class PerformanceDiagnosisEngine
     {
+        static bool IsLikelyIntentionalFpsCap(WorkloadCaptureSession w)
+        {
+            if (w == null || w.AvgFps <= 0) return false;
+            // Flat frame-time variance (< 0.8ms stddev) near a standard cap (30, 60, 75, 90, 120, 144, 165, 240)
+            // OR low GPU-bound % with very tight frame pacing indicates an intentional FPS cap or V-Sync.
+            int[] commonCaps = new[] { 30, 60, 75, 90, 120, 144, 165, 240 };
+            bool nearCap = commonCaps.Any(c => Math.Abs(w.AvgFps - c) <= 3.5);
+            bool verySteady = w.FrameTimeStdDevMs > 0 && w.FrameTimeStdDevMs < 0.8 && w.StallCount33Ms <= 1;
+            return nearCap && verySteady;
+        }
+
         public static List<PerformanceProblemDiagnosis> Diagnose(SystemIntelligenceModel model)
         {
             var list = new List<PerformanceProblemDiagnosis>();
@@ -153,44 +191,49 @@ namespace Eve.Core
             // 1. Thermal Limitation
             if (cap.IsThermallyConstrained || (gpu != null && (gpu.IsThermallyThrottled == true || (gpu.TempC.HasValue && gpu.TempC.Value >= 83))))
             {
+                bool confirmed = gpu != null && gpu.IsThermallyThrottled == true;
                 var d = new PerformanceProblemDiagnosis
                 {
                     Kind = PerformanceProblemKind.ThermalLimitation,
-                    Title = "Thermal headroom limitation",
-                    Severity = (gpu != null && gpu.IsThermallyThrottled == true) ? "High" : "Moderate",
-                    Confidence = (gpu != null && gpu.IsThermallyThrottled == true) ? 0.95 : 0.72,
+                    Title = confirmed ? "Confirmed hardware thermal throttling" : "Elevated GPU temperature (thermal hypothesis)",
+                    Severity = confirmed ? "High" : "Moderate",
+                    EvidenceLevel = confirmed ? DiagnosisEvidenceLevel.ConfirmedLimitation : DiagnosisEvidenceLevel.Hypothesis,
                     UnresolvedDespiteDefaults = true,
                     Guidance = "Physical airflow, cooler mounting, fan curve, or chassis thermal limit must be addressed before expecting software gains."
                 };
                 if (gpu != null && gpu.TempC.HasValue) d.Symptoms.Add("GPU temperature " + gpu.TempC.Value.ToString("0.0") + " C");
-                if (gpu != null && gpu.IsThermallyThrottled == true) d.CausalChain.Add("Hardware thermal throttle flag active (" + gpu.ThrottleReasonHex + ")");
+                if (confirmed) d.CausalChain.Add("Hardware thermal throttle flag active (" + gpu.ThrottleReasonHex + ")");
                 if (cap.FormFactor == FormFactor.Laptop) d.RecommendedRuleIds.Add("os.power_plan");
                 d.CompetingExplanations.Add("High ambient temperature or dust-restricted cooler");
-                d.CompetingExplanations.Add("Aggressive fan curve target or chassis power limit");
+                d.CompetingExplanations.Add("Quiet fan curve target without clock throttling");
                 list.Add(d);
             }
 
-            // 2. VRAM Pressure (distinguishing allocated VRAM vs actual shared-memory spillover)
-            if (gpu != null && gpu.VramTotalMB.HasValue && gpu.VramTotalMB.Value > 0)
+            // 2. VRAM Pressure — explicitly distinguishes shared GPU memory allocation from confirmed VRAM eviction!
+            if (gpu != null && gpu.VramTotalMB.HasValue && gpu.VramTotalMB.Value > 0 && gpu.VramUsedMB.HasValue)
             {
-                double vramPct = gpu.VramUsedMB.HasValue ? (100.0 * gpu.VramUsedMB.Value / gpu.VramTotalMB.Value) : 0;
-                bool spillover = gpu.GpuSharedUsedMB.HasValue && gpu.GpuSharedUsedMB.Value >= 768.0;
-                bool smallVramHighRes = gpu.VramTotalMB.Value <= 8192 && disp != null && disp.Width >= 2560;
-                if (vramPct >= 88.0 || spillover || (smallVramHighRes && vramPct >= 75.0))
+                double vramPct = 100.0 * gpu.VramUsedMB.Value / gpu.VramTotalMB.Value;
+                bool highShared = gpu.GpuSharedUsedMB.HasValue && gpu.GpuSharedUsedMB.Value >= 768.0;
+                bool measuredStalls = latestW != null && (latestW.StallCount33Ms >= 5 || (latestW.AvgFps > 0 && latestW.Low1PctFps / latestW.AvgFps < 0.65));
+                if (vramPct >= 88.0)
                 {
+                    bool confirmedEviction = vramPct >= 92.0 && highShared && measuredStalls;
                     var d = new PerformanceProblemDiagnosis
                     {
                         Kind = PerformanceProblemKind.VramPressure,
-                        Title = spillover ? "Active VRAM exhaustion (spilling to system RAM)" : "High VRAM pressure",
-                        Severity = spillover ? "High" : "Moderate",
-                        Confidence = spillover ? 0.92 : 0.75,
+                        Title = confirmedEviction ? "Confirmed VRAM pressure with frame-time stalls" : "High dedicated VRAM allocation (potential pressure)",
+                        Severity = confirmedEviction ? "High" : "Moderate",
+                        EvidenceLevel = confirmedEviction
+                            ? DiagnosisEvidenceLevel.ConfirmedLimitation
+                            : (highShared ? DiagnosisEvidenceLevel.SupportedExplanation : DiagnosisEvidenceLevel.Hypothesis),
                         UnresolvedDespiteDefaults = true,
-                        Guidance = "Even with optimal Windows settings, exceeding dedicated VRAM forces PCIe transfers to system RAM and causes severe frame-time spikes. Lower texture pool / ray tracing or close background GPU-accelerated browsers."
+                        Guidance = confirmedEviction
+                            ? "Dedicated VRAM is saturated alongside shared-memory commit and measured frame-time stalls. Lower in-game texture pool / ray tracing or close GPU-accelerated background browsers."
+                            : "High VRAM allocation alone does not prove eviction (engines often pre-allocate pools). Capture a workload session to confirm whether frame-time stalls occur."
                     };
-                    d.Symptoms.Add(string.Format("VRAM {0}/{1} MB ({2:0}%)", gpu.VramUsedMB ?? 0, gpu.VramTotalMB.Value, vramPct));
-                    if (spillover) d.CausalChain.Add("Shared system GPU memory spillover at " + gpu.GpuSharedUsedMB.Value.ToString("0") + " MB");
-                    if (smallVramHighRes) d.CausalChain.Add("8 GB or smaller VRAM paired with " + disp.Width + "x" + disp.Height + " display");
-                    d.CompetingExplanations.Add("Game engine pre-allocating unused VRAM pool without active eviction");
+                    d.Symptoms.Add(string.Format("Dedicated VRAM {0}/{1} MB ({2:0}%)", gpu.VramUsedMB.Value, gpu.VramTotalMB.Value, vramPct));
+                    if (highShared) d.CausalChain.Add("Shared system GPU memory allocated at " + gpu.GpuSharedUsedMB.Value.ToString("0") + " MB (allocation alone does not confirm eviction without frame-time stalls)");
+                    d.CompetingExplanations.Add("Game engine pre-allocating unused VRAM pool without active PCIe eviction");
                     d.RecommendedRuleIds.Add("debloat.browser_background_mode");
                     list.Add(d);
                 }
@@ -205,9 +248,9 @@ namespace Eve.Core
                     Kind = PerformanceProblemKind.MemoryPressure,
                     Title = "System memory pressure",
                     Severity = cap.AvailableRamGB < 2.5 ? "High" : "Moderate",
-                    Confidence = 0.88,
+                    EvidenceLevel = cap.AvailableRamGB < 2.5 ? DiagnosisEvidenceLevel.ConfirmedLimitation : DiagnosisEvidenceLevel.SupportedExplanation,
                     UnresolvedDespiteDefaults = true,
-                    Guidance = "Low available RAM causes hard page faults and stutter during gaming and app switching."
+                    Guidance = "Low available RAM increases hard page faults and stutter during gaming and app switching."
                 };
                 d.Symptoms.Add(string.Format("{0:0.0} GB free of {1:0.0} GB RAM", cap.AvailableRamGB, cap.TotalRamGB));
                 if (topProc != null) d.CausalChain.Add(string.Format("Top memory consumer: {0} ({1:0} MB across {2} process(es))", topProc.ProcessName, topProc.TotalWorkingSetMB, topProc.InstanceCount));
@@ -217,25 +260,27 @@ namespace Eve.Core
                 list.Add(d);
             }
 
-            // 4. Background Workload Contention (OBS x264, duplicate capture, lingering browsers)
+            // 4. Background Workload Contention (OBS x264, duplicate capture, measured CPU contenders)
             bool obsRunning = cap.RunningProcesses.Any(p => p.Equals("obs64", StringComparison.OrdinalIgnoreCase) || p.Equals("obs32", StringComparison.OrdinalIgnoreCase));
-            bool obsX264 = cap.ObsConfig != null && cap.ObsConfig.IsInstalled && (cap.ObsConfig.Encoder ?? "").IndexOf("x264", StringComparison.OrdinalIgnoreCase) >= 0 && gpu != null && !gpu.IsIntegrated;
+            bool obsX264 = cap.ObsConfig != null && cap.ObsConfig.IsInstalled && (cap.ObsConfig.Encoder ?? "").IndexOf("x264", StringComparison.OrdinalIgnoreCase) >= 0 && gpu != null && gpu.SupportsNvenc;
             bool dupCapture = obsRunning && (cap.Os.GameDvrEnabled == true || cap.RunningProcesses.Any(p => p.Equals("NVIDIA Overlay", StringComparison.OrdinalIgnoreCase) || p.Equals("MedalEncoder", StringComparison.OrdinalIgnoreCase)));
-            if (obsX264 || dupCapture)
+            var activeCpuContenders = ProcessOptimizer.AnalyzeContention(cap).Where(f => f.EligibleForEcoQos).ToList();
+            if (obsX264 || dupCapture || activeCpuContenders.Count > 0)
             {
                 var d = new PerformanceProblemDiagnosis
                 {
                     Kind = PerformanceProblemKind.BackgroundContention,
-                    Title = obsX264 ? "OBS software x264 encoding contending with CPU" : "Concurrent background capture contention",
-                    Severity = "High",
-                    Confidence = 0.88,
+                    Title = obsX264 ? "OBS software x264 encoding contending with CPU" : (dupCapture ? "Concurrent background capture contention" : "Active background CPU contention"),
+                    Severity = (obsX264 || dupCapture) ? "High" : "Moderate",
+                    EvidenceLevel = (dupCapture || activeCpuContenders.Count > 0) ? DiagnosisEvidenceLevel.SupportedExplanation : DiagnosisEvidenceLevel.Hypothesis,
                     Guidance = obsX264
-                        ? "Switching OBS from CPU x264 to hardware NVENC/AMF preserves recording quality while eliminating CPU frame-time contention."
-                        : "Consolidating to a single capture engine eliminates redundant video encoding and composition overhead."
+                        ? "Switching OBS from CPU x264 to hardware NVENC eliminates CPU thread contention (review a short test recording to verify visual quality matches your preference)."
+                        : "Consolidate duplicate capture tools or restrict active background CPU contenders while preserving OBS/Discord."
                 };
-                if (obsX264) { d.CausalChain.Add("OBS profile uses software x264 despite discrete GPU (" + gpu.Name + ")"); d.RecommendedRuleIds.Add("app.obs_optimization"); }
+                if (obsX264) { d.CausalChain.Add("OBS profile uses software x264 despite NVENC-capable GPU (" + gpu.Name + ")"); d.RecommendedRuleIds.Add("app.obs_optimization"); }
                 if (cap.Os.GameDvrEnabled == true) { d.CausalChain.Add("Windows Game DVR background recording is enabled alongside OBS"); d.RecommendedRuleIds.Add("debloat.game_dvr_capture"); }
-                d.CompetingExplanations.Add("User may intentionally capture separate sources");
+                foreach (var c in activeCpuContenders.Take(2)) d.CausalChain.Add(c.Reason);
+                d.CompetingExplanations.Add("User may intentionally capture separate sources or run background work");
                 list.Add(d);
             }
 
@@ -245,9 +290,9 @@ namespace Eve.Core
                 var d = new PerformanceProblemDiagnosis
                 {
                     Kind = PerformanceProblemKind.ExcessiveIdlePower,
-                    Title = "Elevated idle/desktop GPU power draw",
+                    Title = "Elevated desktop GPU power draw",
                     Severity = "Moderate",
-                    Confidence = 0.80,
+                    EvidenceLevel = gpu.NvidiaDrsPowerMode == 1 ? DiagnosisEvidenceLevel.SupportedExplanation : DiagnosisEvidenceLevel.Hypothesis,
                     Guidance = "Inspect active GPU processes, multi-monitor refresh-rate memory clock locks, and NVIDIA Global Power Management Mode."
                 };
                 d.Symptoms.Add(string.Format("{0:0.0}W at {1}% GPU utilization ({2})", gpu.PowerDrawW.Value, gpu.UtilPct.Value, gpu.PState));
@@ -263,20 +308,21 @@ namespace Eve.Core
                 list.Add(d);
             }
 
-            // 6. Poor Frame Pacing / 7. Low Sustained FPS / 8. CPU vs GPU Bottleneck (from workload telemetry or topology)
+            // 6. Workload-Measured Frame Pacing, GPU Bottleneck & CPU Bottleneck (respects intentional FPS caps!)
             if (latestW != null)
             {
+                bool intentionalCap = IsLikelyIntentionalFpsCap(latestW);
                 bool pacingBad = (latestW.AvgFps > 0 && latestW.Low1PctFps > 0 && (latestW.Low1PctFps / latestW.AvgFps) < 0.65) || latestW.StallCount33Ms >= 5;
                 if (pacingBad)
                 {
                     var d = new PerformanceProblemDiagnosis
                     {
                         Kind = PerformanceProblemKind.PoorFramePacing,
-                        Title = "Poor frame pacing (1% low stutter)",
+                        Title = "Confirmed poor frame pacing (1% low stutter)",
                         Severity = "High",
-                        Confidence = 0.86,
+                        EvidenceLevel = DiagnosisEvidenceLevel.ConfirmedLimitation,
                         UnresolvedDespiteDefaults = true,
-                        Guidance = "Investigate shader compilation stalls, background contention, presentation mode (Flip-Model), and CPU scheduling."
+                        Guidance = "Investigate shader compilation stalls, VRAM pressure, background contention, and presentation mode (Flip-Model)."
                     };
                     d.Symptoms.Add(string.Format("{0}: Avg {1:0.0} FPS, 1% Low {2:0.0} FPS, {3} stalls >33ms", latestW.ProcessName, latestW.AvgFps, latestW.Low1PctFps, latestW.StallCount33Ms));
                     d.RecommendedRuleIds.Add("gfx.directx_flip_model");
@@ -289,49 +335,36 @@ namespace Eve.Core
                     var d = new PerformanceProblemDiagnosis
                     {
                         Kind = PerformanceProblemKind.GpuBottleneck,
-                        Title = "GPU-bound workload",
+                        Title = "Confirmed GPU-bound workload",
                         Severity = "Moderate",
-                        Confidence = 0.85,
+                        EvidenceLevel = DiagnosisEvidenceLevel.ConfirmedLimitation,
                         UnresolvedDespiteDefaults = true,
-                        Guidance = "GPU is saturated (>=90% GPU busy). OS/CPU tweaks will not increase peak FPS; reduce render resolution, enable DLSS/FSR/XeSS, or cap FPS slightly below refresh rate for lower input latency."
+                        Guidance = "GPU is saturated (>=90% GPU busy). OS/CPU tweaks will not raise peak FPS; enable in-game DLSS/FSR/XeSS, reduce heavy GPU settings (ray tracing/volumetrics), or cap FPS slightly below refresh rate for lower input latency."
                     };
                     d.Symptoms.Add(string.Format("{0}: {1:0}% GPU-bound at {2:0.0} FPS", latestW.ProcessName, latestW.GpuBoundPct.Value, latestW.AvgFps));
                     d.RecommendedRuleIds.Add("gfx.nvidia_app_profiles");
                     list.Add(d);
                 }
-                else if (latestW.GpuBoundPct.HasValue && latestW.GpuBoundPct.Value < 65.0 && latestW.AvgFps < (disp != null && disp.RefreshHz > 0 ? disp.RefreshHz * 0.85 : 120))
+                else if (!intentionalCap && latestW.GpuBoundPct.HasValue && latestW.GpuBoundPct.Value < 65.0 && latestW.AvgFps > 0 && disp != null && latestW.AvgFps < disp.RefreshHz * 0.85)
                 {
                     var d = new PerformanceProblemDiagnosis
                     {
                         Kind = PerformanceProblemKind.CpuBottleneck,
                         Title = "CPU or engine-limited workload",
                         Severity = "Moderate",
-                        Confidence = 0.78,
+                        EvidenceLevel = DiagnosisEvidenceLevel.SupportedExplanation,
                         UnresolvedDespiteDefaults = true,
-                        Guidance = "GPU is under-utilized while frame rate is below display refresh. Check background CPU contention, memory speed (XMP/EXPO), and single-thread engine limits."
+                        Guidance = "GPU is under-utilized without an obvious FPS cap. Check background CPU contention, memory speed (XMP/EXPO), and single-thread engine limits."
                     };
-                    d.Symptoms.Add(string.Format("{0}: only {1:0}% GPU-bound at {2:0.0} FPS", latestW.ProcessName, latestW.GpuBoundPct.Value, latestW.AvgFps));
+                    d.Symptoms.Add(string.Format("{0}: {1:0}% GPU-bound at {2:0.0} FPS", latestW.ProcessName, latestW.GpuBoundPct.Value, latestW.AvgFps));
+                    d.CompetingExplanations.Add("In-game frame limiter, V-Sync, or engine tick cap");
                     d.RecommendedRuleIds.Add("cpu.core_parking_ac");
                     d.RecommendedRuleIds.Add("app.obs_optimization");
                     list.Add(d);
                 }
-
-                if (disp != null && disp.RefreshHz >= 120 && latestW.AvgFps > 0 && latestW.AvgFps < disp.RefreshHz * 0.5)
-                {
-                    list.Add(new PerformanceProblemDiagnosis
-                    {
-                        Kind = PerformanceProblemKind.LowSustainedFps,
-                        Title = "Sustained FPS well below display refresh capability",
-                        Severity = "Moderate",
-                        Confidence = 0.80,
-                        UnresolvedDespiteDefaults = true,
-                        Symptoms = new List<string> { string.Format("Avg {0:0.0} FPS on {1}Hz display", latestW.AvgFps, disp.RefreshHz) },
-                        Guidance = "Check whether GPU saturation, thermal throttling, or in-game render scale is limiting sustained frame rate."
-                    });
-                }
             }
 
-            // 9. Network Latency & Jitter
+            // 7. Network Latency & Jitter
             var ethIssue = cap.Networks != null ? cap.Networks.FirstOrDefault(n => n.IsEthernet && ((n.EeeEnabled == true && n.EeeValidated) || (n.RssEnabled == false && n.RssValidated))) : null;
             var dpcReading = cap.Sensors != null ? cap.Sensors.FirstOrDefault(s => s.Key == "sys.dpc_time_pct" && s.IsValid && s.NumericValue.HasValue && s.NumericValue.Value >= 5.0) : null;
             if (ethIssue != null || dpcReading != null)
@@ -339,9 +372,9 @@ namespace Eve.Core
                 var d = new PerformanceProblemDiagnosis
                 {
                     Kind = PerformanceProblemKind.NetworkLatencyJitter,
-                    Title = dpcReading != null ? "Elevated kernel DPC latency" : "Ethernet adapter power-saving / RSS configuration",
+                    Title = dpcReading != null ? "Elevated kernel DPC latency" : "Ethernet adapter EEE/RSS configuration (latency hypothesis)",
                     Severity = dpcReading != null ? "High" : "Moderate",
-                    Confidence = dpcReading != null ? 0.85 : 0.65,
+                    EvidenceLevel = dpcReading != null ? DiagnosisEvidenceLevel.SupportedExplanation : DiagnosisEvidenceLevel.Hypothesis,
                     Guidance = dpcReading != null
                         ? "High DPC time indicates a driver ISR/DPC latency bottleneck; inspect storage, network, and audio drivers."
                         : "Validated Ethernet EEE/RSS configuration may contribute to packet-wake jitter; verify with latency measurement."
@@ -351,7 +384,7 @@ namespace Eve.Core
                 list.Add(d);
             }
 
-            // 10. Slow App Responsiveness (PCIe narrow link, SSD headroom, TRIM off, heavy startup)
+            // 8. Slow App Responsiveness
             bool narrowPcie = gpu != null && !gpu.IsIntegrated && gpu.PcieWidthCurrent > 0 && gpu.PcieWidthCurrent <= 4;
             bool lowDisk = cap.Drives != null && cap.Drives.Any(dr => dr.SizeGB > 0 && (dr.FreeGB / dr.SizeGB) < 0.12);
             if (narrowPcie || lowDisk || cap.Os.TrimDisabled == true)
@@ -359,9 +392,9 @@ namespace Eve.Core
                 var d = new PerformanceProblemDiagnosis
                 {
                     Kind = PerformanceProblemKind.SlowAppResponsiveness,
-                    Title = "I/O or bus bandwidth constraint affecting responsiveness",
+                    Title = "I/O or bus bandwidth constraint",
                     Severity = "Moderate",
-                    Confidence = 0.82,
+                    EvidenceLevel = DiagnosisEvidenceLevel.SupportedExplanation,
                     UnresolvedDespiteDefaults = narrowPcie || lowDisk,
                     Guidance = "Resolve SSD free-space exhaustion, disabled TRIM, or narrow PCIe link width to prevent asset-streaming stalls."
                 };

@@ -193,6 +193,23 @@ namespace Eve.Core
         public string PciBusId = "";           // Stable PCIe bus identifier
         public string PnpDeviceId = "";        // Windows PnP PCI device ID
         public List<GpuProcessActivity> ActiveGpuProcesses = new List<GpuProcessActivity>();
+
+        [ScriptIgnore]
+        public bool SupportsNvenc
+        {
+            get
+            {
+                if (!string.Equals(Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase) || IsIntegrated) return false;
+                string n = (Name ?? "").ToUpperInvariant();
+                // Discrete NVIDIA cards without NVENC hardware encoder silicon
+                if (n.Contains("GT 1030") || n.Contains("GT 710") || n.Contains("GT 730") ||
+                    n.Contains("MX110") || n.Contains("MX130") || n.Contains("MX150") ||
+                    n.Contains("MX230") || n.Contains("MX250") || n.Contains("MX330") ||
+                    n.Contains("MX350") || n.Contains("MX450") || n.Contains("MX550"))
+                    return false;
+                return true;
+            }
+        }
     }
 
     public class ServiceTelemetryInfo
@@ -262,6 +279,8 @@ namespace Eve.Core
         public string ProcessName = "";
         public int InstanceCount = 0;
         public double TotalWorkingSetMB = 0;
+        public double CpuPct = 0;          // Measured CPU utilization % (not inferred from memory!)
+        public bool IsForeground = false;  // True when owning the active foreground window
     }
 
     public class ObsConfigInfo
@@ -270,7 +289,9 @@ namespace Eve.Core
         public string ProfileName = "";
         public string BasicIniPath = "";       // Stripped on anonymization
         public string EncoderJsonPath = "";    // Stripped on anonymization
-        public string OutputMode = "Unknown";
+        public string OutputMode = "Unknown";  // Simple | Advanced | Unknown
+        public string EncoderKeyName = "";     // Exact active INI key (RecEncoder vs SimpleOutputRecEncoder)
+        public string EncoderSection = "";     // Exact active INI section ([AdvOut] vs [SimpleOutput])
         public string Encoder = "Unknown";
         public string Preset = "Unknown";
         public string RateControl = "Unknown";
