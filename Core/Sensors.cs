@@ -25,29 +25,35 @@ namespace Eve.Core
 
         public static void CollectRelevant(SystemCapabilities cap, IEnumerable<ISensorProvider> providers = null)
         {
-            var list = providers ?? CreateDefaultProviders();
+            var list = (providers ?? CreateDefaultProviders()).Where(p => p.IsRelevantFor(cap)).ToList();
             cap.Sensors.Clear();
-            foreach (var p in list)
+            if (list.Count == 0) return;
+            var results = new List<SensorReading>[list.Count];
+            System.Threading.Tasks.Parallel.For(0, list.Count, idx =>
             {
-                if (!p.IsRelevantFor(cap)) continue;
+                var p = list[idx];
                 try
                 {
-                    var readings = p.ReadSensors(cap);
-                    if (readings != null) cap.Sensors.AddRange(readings);
+                    results[idx] = p.ReadSensors(cap);
                 }
                 catch (Exception ex)
                 {
-                    cap.Sensors.Add(new SensorReading
+                    results[idx] = new List<SensorReading>
                     {
-                        Key = "provider." + p.VendorScope.ToLowerInvariant() + ".error",
-                        Subsystem = p.VendorScope,
-                        Source = p.Name,
-                        Availability = SensorAvailability.Error,
-                        IsValid = false,
-                        Note = ex.Message
-                    });
+                        new SensorReading
+                        {
+                            Key = "provider." + p.VendorScope.ToLowerInvariant() + ".error",
+                            Subsystem = p.VendorScope,
+                            Source = p.Name,
+                            Availability = SensorAvailability.Error,
+                            IsValid = false,
+                            Note = ex.Message
+                        }
+                    };
                 }
-            }
+            });
+            for (int i = 0; i < results.Length; i++)
+                if (results[i] != null) cap.Sensors.AddRange(results[i]);
         }
     }
 
@@ -66,108 +72,83 @@ namespace Eve.Core
             var readings = new List<SensorReading>();
             DateTime now = DateTime.UtcNow;
 
-            // 1. Per-process GPU Engine utilization (vendor-independent!)
+            // Sample PDH GPU Engine + DPC/Interrupt counters together with one shared 160ms delta window (cuts ~210ms sequential wait)
+            PerformanceCounterCategory gpuCat = null;
+            Dictionary<string, CounterSample> gpuT0 = null;
+            PerformanceCounter pcDpc = null, pcInt = null;
+            bool gpuOk = false, dpcOk = false;
             try
             {
-                var gpuProcs = SampleGpuProcesses();
-                if (cap.PrimaryGpu != null)
-                    cap.PrimaryGpu.ActiveGpuProcesses = gpuProcs;
-
-                double total3D = gpuProcs.Sum(p => p.Util3DPct);
-                double totalEnc = gpuProcs.Sum(p => p.UtilEncodePct);
-                double totalDec = gpuProcs.Sum(p => p.UtilDecodePct);
-
-                readings.Add(new SensorReading
+                if (PerformanceCounterCategory.Exists("GPU Engine"))
                 {
-                    Key = "gpu.win_engine_3d_pct",
-                    Subsystem = "Graphics",
-                    Source = Name,
-                    Availability = SensorAvailability.Available,
-                    NumericValue = Math.Round(Math.Min(100.0, total3D), 1),
-                    Units = "%",
-                    TimestampUtc = now,
-                    IsValid = true,
-                    Note = gpuProcs.Count + " active GPU processes"
-                });
-
-                readings.Add(new SensorReading
-                {
-                    Key = "gpu.win_engine_encode_pct",
-                    Subsystem = "Graphics",
-                    Source = Name,
-                    Availability = SensorAvailability.Available,
-                    NumericValue = Math.Round(Math.Min(100.0, totalEnc), 1),
-                    Units = "%",
-                    TimestampUtc = now,
-                    IsValid = true
-                });
-
-                if (cap.PrimaryGpu != null && !cap.PrimaryGpu.EncPct.HasValue && totalEnc > 0)
-                    cap.PrimaryGpu.EncPct = (int)Math.Round(Math.Min(100.0, totalEnc));
-                if (cap.PrimaryGpu != null && !cap.PrimaryGpu.UtilPct.HasValue && gpuProcs.Count > 0)
-                    cap.PrimaryGpu.UtilPct = (int)Math.Round(Math.Min(100.0, Math.Max(total3D, Math.Max(totalEnc, totalDec))));
-            }
-            catch (Exception ex)
-            {
-                readings.Add(new SensorReading
-                {
-                    Key = "gpu.win_engine_3d_pct",
-                    Subsystem = "Graphics",
-                    Source = Name,
-                    Availability = SensorAvailability.Unavailable,
-                    TimestampUtc = now,
-                    IsValid = false,
-                    Note = "GPU Engine counters unavailable: " + ex.Message
-                });
-            }
-
-            // 2. Vendor-independent DPC & Interrupt time behavioral counters (links Network/Peripherals -> CPU/Audio/Frame-pacing)
-            try
-            {
-                using (var pcDpc = new PerformanceCounter("Processor", "% DPC Time", "_Total"))
-                using (var pcInt = new PerformanceCounter("Processor", "% Interrupt Time", "_Total"))
-                {
-                    pcDpc.NextValue();
-                    pcInt.NextValue();
-                    System.Threading.Thread.Sleep(150);
-                    double dpc = Math.Round(pcDpc.NextValue(), 2);
-                    double intr = Math.Round(pcInt.NextValue(), 2);
-                    readings.Add(new SensorReading
+                    gpuCat = new PerformanceCounterCategory("GPU Engine");
+                    var data = gpuCat.ReadCategory();
+                    if (data.Contains("Utilization Percentage"))
                     {
-                        Key = "sys.dpc_time_pct",
-                        Subsystem = "Network & Peripherals",
-                        Source = Name,
-                        Availability = SensorAvailability.Available,
-                        NumericValue = dpc,
-                        Units = "%",
-                        TimestampUtc = DateTime.UtcNow,
-                        IsValid = true
-                    });
-                    readings.Add(new SensorReading
-                    {
-                        Key = "sys.interrupt_time_pct",
-                        Subsystem = "Network & Peripherals",
-                        Source = Name,
-                        Availability = SensorAvailability.Available,
-                        NumericValue = intr,
-                        Units = "%",
-                        TimestampUtc = DateTime.UtcNow,
-                        IsValid = true
-                    });
+                        gpuT0 = new Dictionary<string, CounterSample>(StringComparer.OrdinalIgnoreCase);
+                        foreach (InstanceData inst in data["Utilization Percentage"].Values)
+                            gpuT0[inst.InstanceName] = inst.Sample;
+                        gpuOk = true;
+                    }
                 }
             }
+            catch { }
+
+            try
+            {
+                pcDpc = new PerformanceCounter("Processor", "% DPC Time", "_Total");
+                pcInt = new PerformanceCounter("Processor", "% Interrupt Time", "_Total");
+                pcDpc.NextValue();
+                pcInt.NextValue();
+                dpcOk = true;
+            }
             catch (Exception ex)
             {
                 readings.Add(new SensorReading
                 {
-                    Key = "sys.dpc_time_pct",
-                    Subsystem = "Network & Peripherals",
-                    Source = Name,
-                    Availability = SensorAvailability.Unavailable,
-                    TimestampUtc = DateTime.UtcNow,
-                    IsValid = false,
+                    Key = "sys.dpc_time_pct", Subsystem = "Network & Peripherals", Source = Name,
+                    Availability = SensorAvailability.Unavailable, TimestampUtc = DateTime.UtcNow, IsValid = false,
                     Note = "DPC counter unavailable on this locale/OS: " + ex.GetType().Name
                 });
+            }
+
+            if (gpuOk || dpcOk) System.Threading.Thread.Sleep(160);
+
+            if (gpuOk && gpuCat != null && gpuT0 != null)
+            {
+                try
+                {
+                    var gpuProcs = CollectGpuProcessesFromDelta(gpuCat, gpuT0);
+                    if (cap.PrimaryGpu != null) cap.PrimaryGpu.ActiveGpuProcesses = gpuProcs;
+                    double total3D = gpuProcs.Sum(p => p.Util3DPct);
+                    double totalEnc = gpuProcs.Sum(p => p.UtilEncodePct);
+                    double totalDec = gpuProcs.Sum(p => p.UtilDecodePct);
+                    readings.Add(new SensorReading { Key = "gpu.win_engine_3d_pct", Subsystem = "Graphics", Source = Name, Availability = SensorAvailability.Available, NumericValue = Math.Round(Math.Min(100.0, total3D), 1), Units = "%", TimestampUtc = now, IsValid = true, Note = gpuProcs.Count + " active GPU processes" });
+                    readings.Add(new SensorReading { Key = "gpu.win_engine_encode_pct", Subsystem = "Graphics", Source = Name, Availability = SensorAvailability.Available, NumericValue = Math.Round(Math.Min(100.0, totalEnc), 1), Units = "%", TimestampUtc = now, IsValid = true });
+                    if (cap.PrimaryGpu != null && !cap.PrimaryGpu.EncPct.HasValue && totalEnc > 0) cap.PrimaryGpu.EncPct = (int)Math.Round(Math.Min(100.0, totalEnc));
+                    if (cap.PrimaryGpu != null && !cap.PrimaryGpu.UtilPct.HasValue && gpuProcs.Count > 0) cap.PrimaryGpu.UtilPct = (int)Math.Round(Math.Min(100.0, Math.Max(total3D, Math.Max(totalEnc, totalDec))));
+                }
+                catch (Exception ex)
+                {
+                    readings.Add(new SensorReading { Key = "gpu.win_engine_3d_pct", Subsystem = "Graphics", Source = Name, Availability = SensorAvailability.Unavailable, TimestampUtc = now, IsValid = false, Note = "GPU Engine counters unavailable: " + ex.Message });
+                }
+            }
+            else
+            {
+                readings.Add(new SensorReading { Key = "gpu.win_engine_3d_pct", Subsystem = "Graphics", Source = Name, Availability = SensorAvailability.Unavailable, TimestampUtc = now, IsValid = false, Note = "GPU Engine counters unavailable" });
+            }
+
+            if (dpcOk && pcDpc != null && pcInt != null)
+            {
+                try
+                {
+                    double dpc = Math.Round(pcDpc.NextValue(), 2);
+                    double intr = Math.Round(pcInt.NextValue(), 2);
+                    readings.Add(new SensorReading { Key = "sys.dpc_time_pct", Subsystem = "Network & Peripherals", Source = Name, Availability = SensorAvailability.Available, NumericValue = dpc, Units = "%", TimestampUtc = DateTime.UtcNow, IsValid = true });
+                    readings.Add(new SensorReading { Key = "sys.interrupt_time_pct", Subsystem = "Network & Peripherals", Source = Name, Availability = SensorAvailability.Available, NumericValue = intr, Units = "%", TimestampUtc = DateTime.UtcNow, IsValid = true });
+                }
+                catch { }
+                finally { try { pcDpc.Dispose(); pcInt.Dispose(); } catch { } }
             }
 
             // 3. DXGKrnl GPU Adapter Memory (Dedicated VRAM vs Shared System-RAM spillover)
@@ -190,43 +171,12 @@ namespace Eve.Core
             return readings;
         }
 
-        static bool SampleGpuAdapterMemoryMb(out double dedicatedMb, out double sharedMb)
-        {
-            dedicatedMb = 0; sharedMb = 0;
-            if (!PerformanceCounterCategory.Exists("GPU Adapter Memory")) return false;
-            var cat = new PerformanceCounterCategory("GPU Adapter Memory");
-            var data = cat.ReadCategory();
-            if (!data.Contains("Dedicated Usage") && !data.Contains("Shared Usage")) return false;
-            long maxDed = 0, maxShared = 0;
-            if (data.Contains("Dedicated Usage"))
-                foreach (InstanceData inst in data["Dedicated Usage"].Values)
-                    if (inst.Sample.RawValue > maxDed) maxDed = inst.Sample.RawValue;
-            if (data.Contains("Shared Usage"))
-                foreach (InstanceData inst in data["Shared Usage"].Values)
-                    if (inst.Sample.RawValue > maxShared) maxShared = inst.Sample.RawValue;
-            dedicatedMb = Math.Round(maxDed / 1048576.0, 1);
-            sharedMb = Math.Round(maxShared / 1048576.0, 1);
-            return maxDed > 0 || maxShared > 0;
-        }
-
-        public static List<GpuProcessActivity> SampleGpuProcesses()
+        static List<GpuProcessActivity> CollectGpuProcessesFromDelta(PerformanceCounterCategory cat, Dictionary<string, CounterSample> firstSamples)
         {
             var byPid = new Dictionary<int, GpuProcessActivity>();
-            if (!PerformanceCounterCategory.Exists("GPU Engine")) return new List<GpuProcessActivity>();
-
-            var cat = new PerformanceCounterCategory("GPU Engine");
-            var data = cat.ReadCategory();
-            if (!data.Contains("Utilization Percentage")) return new List<GpuProcessActivity>();
-
-            var col = data["Utilization Percentage"];
-            // First snapshot for baseline, brief pause, second snapshot for delta
-            var firstSamples = new Dictionary<string, CounterSample>(StringComparer.OrdinalIgnoreCase);
-            foreach (InstanceData inst in col.Values)
-                firstSamples[inst.InstanceName] = inst.Sample;
-
-            System.Threading.Thread.Sleep(220);
-
+            Dictionary<int, string> pidNames = null;
             var data2 = cat.ReadCategory();
+            if (!data2.Contains("Utilization Percentage")) return new List<GpuProcessActivity>();
             var col2 = data2["Utilization Percentage"];
             foreach (InstanceData inst in col2.Values)
             {
@@ -244,8 +194,17 @@ namespace Eve.Core
                 GpuProcessActivity act;
                 if (!byPid.TryGetValue(pid, out act))
                 {
-                    string pname = "pid_" + pid;
-                    try { using (var proc = Process.GetProcessById(pid)) pname = proc.ProcessName; } catch { }
+                    if (pidNames == null)
+                    {
+                        pidNames = new Dictionary<int, string>();
+                        foreach (var pr in Process.GetProcesses())
+                        {
+                            try { pidNames[pr.Id] = pr.ProcessName; } catch { }
+                            finally { try { pr.Dispose(); } catch { } }
+                        }
+                    }
+                    string pname;
+                    if (!pidNames.TryGetValue(pid, out pname)) pname = "pid_" + pid;
                     act = new GpuProcessActivity { Pid = pid, ProcessName = pname };
                     byPid[pid] = act;
                 }
@@ -254,7 +213,6 @@ namespace Eve.Core
                 else if (eng.Contains("decode")) act.UtilDecodePct += val;
                 else if (eng.Contains("copy")) act.UtilCopyPct += val;
             }
-
             foreach (var a in byPid.Values)
             {
                 a.Util3DPct = Math.Round(Math.Min(100.0, a.Util3DPct), 1);
@@ -262,8 +220,26 @@ namespace Eve.Core
                 a.UtilDecodePct = Math.Round(Math.Min(100.0, a.UtilDecodePct), 1);
                 a.UtilCopyPct = Math.Round(Math.Min(100.0, a.UtilCopyPct), 1);
             }
-
             return byPid.Values.OrderByDescending(p => p.TotalPct).Take(8).ToList();
+        }
+
+        static bool SampleGpuAdapterMemoryMb(out double dedicatedMb, out double sharedMb)
+        {
+            dedicatedMb = 0; sharedMb = 0;
+            if (!PerformanceCounterCategory.Exists("GPU Adapter Memory")) return false;
+            var cat = new PerformanceCounterCategory("GPU Adapter Memory");
+            var data = cat.ReadCategory();
+            if (!data.Contains("Dedicated Usage") && !data.Contains("Shared Usage")) return false;
+            long maxDed = 0, maxShared = 0;
+            if (data.Contains("Dedicated Usage"))
+                foreach (InstanceData inst in data["Dedicated Usage"].Values)
+                    if (inst.Sample.RawValue > maxDed) maxDed = inst.Sample.RawValue;
+            if (data.Contains("Shared Usage"))
+                foreach (InstanceData inst in data["Shared Usage"].Values)
+                    if (inst.Sample.RawValue > maxShared) maxShared = inst.Sample.RawValue;
+            dedicatedMb = Math.Round(maxDed / 1048576.0, 1);
+            sharedMb = Math.Round(maxShared / 1048576.0, 1);
+            return maxDed > 0 || maxShared > 0;
         }
     }
 
@@ -285,50 +261,55 @@ namespace Eve.Core
             var nvGpu = cap.Gpus.FirstOrDefault(g => string.Equals(g.Vendor, "NVIDIA", StringComparison.OrdinalIgnoreCase));
             if (nvGpu == null) return readings;
 
-            string line = RunNvidiaSmi();
-            if (string.IsNullOrWhiteSpace(line))
+            bool gotTelemetry = NvmlNative.TryReadGpu(nvGpu);
+            if (!gotTelemetry)
             {
-                readings.Add(new SensorReading
+                string line = RunNvidiaSmi();
+                if (string.IsNullOrWhiteSpace(line))
                 {
-                    Key = "gpu.nvml.status",
-                    Subsystem = "Graphics",
-                    Source = Name,
-                    Availability = SensorAvailability.Unavailable,
-                    TimestampUtc = now,
-                    IsValid = false,
-                    Note = "nvidia-smi did not return telemetry"
-                });
-                return readings;
-            }
+                    readings.Add(new SensorReading
+                    {
+                        Key = "gpu.nvml.status", Subsystem = "Graphics", Source = Name,
+                        Availability = SensorAvailability.Unavailable, TimestampUtc = now, IsValid = false,
+                        Note = "nvml.dll and nvidia-smi did not return telemetry"
+                    });
+                    return readings;
+                }
 
-            string[] p = line.Split(',');
-            if (p.Length < 11) return readings;
+                string[] p = line.Split(',');
+                if (p.Length < 11) return readings;
 
-            nvGpu.TempC = ParseD(p[0]);
-            nvGpu.PowerDrawW = ParseD(p[1]);
-            nvGpu.PowerLimitW = ParseD(p[2]);
-            nvGpu.PowerMaxW = ParseD(p[3]);
-            nvGpu.ClockMHz = ParseI(p[4]);
-            nvGpu.MemClockMHz = ParseI(p[5]);
-            nvGpu.PState = p[6].Trim();
-            nvGpu.FanPct = ParseI(p[7]);
-            nvGpu.UtilPct = ParseI(p[8]);
-            nvGpu.EncPct = ParseI(p[9]);
-            nvGpu.ThrottleReasonHex = p[10].Trim();
-            if (p.Length >= 13)
-            {
-                nvGpu.VramTotalMB = ParseI(p[11]);
-                nvGpu.VramUsedMB = ParseI(p[12]);
-            }
+                nvGpu.TempC = NvidiaParseUtil.ParseD(p[0]);
+                nvGpu.PowerDrawW = NvidiaParseUtil.ParseD(p[1]);
+                nvGpu.PowerLimitW = NvidiaParseUtil.ParseD(p[2]);
+                nvGpu.PowerMaxW = NvidiaParseUtil.ParseD(p[3]);
+                nvGpu.ClockMHz = NvidiaParseUtil.ParseI(p[4]);
+                nvGpu.MemClockMHz = NvidiaParseUtil.ParseI(p[5]);
+                nvGpu.PState = p[6].Trim();
+                nvGpu.FanPct = NvidiaParseUtil.ParseI(p[7]);
+                nvGpu.UtilPct = NvidiaParseUtil.ParseI(p[8]);
+                nvGpu.EncPct = NvidiaParseUtil.ParseI(p[9]);
+                nvGpu.ThrottleReasonHex = p[10].Trim();
+                if (p.Length >= 13)
+                {
+                    nvGpu.VramTotalMB = NvidiaParseUtil.ParseI(p[11]);
+                    nvGpu.VramUsedMB = NvidiaParseUtil.ParseI(p[12]);
+                }
+                if (p.Length >= 16)
+                {
+                    if (!string.IsNullOrWhiteSpace(p[13])) nvGpu.DriverVersion = p[13].Trim();
+                    int? pg = NvidiaParseUtil.ParseI(p[14]); if (pg.HasValue) nvGpu.PcieGenCurrent = pg.Value;
+                    int? pw = NvidiaParseUtil.ParseI(p[15]); if (pw.HasValue) nvGpu.PcieWidthCurrent = pw.Value;
+                }
 
-            // Parse NVML throttle bitmask: 0x20 = SW Thermal Slowdown, 0x40 = HW Thermal Slowdown
-            try
-            {
-                string hex = nvGpu.ThrottleReasonHex.Replace("0x", "").Replace("0X", "");
-                ulong mask = Convert.ToUInt64(hex, 16);
-                nvGpu.IsThermallyThrottled = ((mask & 0x60UL) != 0);
+                try
+                {
+                    string hex = nvGpu.ThrottleReasonHex.Replace("0x", "").Replace("0X", "");
+                    ulong mask = Convert.ToUInt64(hex, 16);
+                    nvGpu.IsThermallyThrottled = ((mask & 0x60UL) != 0);
+                }
+                catch { nvGpu.IsThermallyThrottled = null; }
             }
-            catch { nvGpu.IsThermallyThrottled = null; }
 
             AddNum(readings, "gpu.temp_c", "Graphics", nvGpu.TempC, "C", now);
             AddNum(readings, "gpu.power_w", "Graphics", nvGpu.PowerDrawW, "W", now);
@@ -405,7 +386,7 @@ namespace Eve.Core
                 var psi = new ProcessStartInfo
                 {
                     FileName = "nvidia-smi",
-                    Arguments = "--query-gpu=temperature.gpu,power.draw,power.limit,power.max_limit,clocks.gr,clocks.mem,pstate,fan.speed,utilization.gpu,utilization.encoder,clocks_throttle_reasons.active,memory.total,memory.used --format=csv,noheader,nounits",
+                    Arguments = "--query-gpu=temperature.gpu,power.draw,power.limit,power.max_limit,clocks.gr,clocks.mem,pstate,fan.speed,utilization.gpu,utilization.encoder,clocks_throttle_reasons.active,memory.total,memory.used,driver_version,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader,nounits",
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     CreateNoWindow = true
@@ -419,13 +400,89 @@ namespace Eve.Core
             }
             catch { return null; }
         }
+    }
 
-        static double? ParseD(string s)
+    // Fast in-process native NVML binding (avoids spawning nvidia-smi.exe on every scan; cached handle across calls).
+    internal static class NvmlNative
+    {
+        [StructLayout(LayoutKind.Sequential)] struct NvmlUtil { public uint gpu; public uint memory; }
+        [StructLayout(LayoutKind.Sequential)] struct NvmlMem { public ulong total; public ulong free; public ulong used; }
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlInit_v2();
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetHandleByIndex_v2(uint idx, out IntPtr dev);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlSystemGetDriverVersion(StringBuilder sb, uint len);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetTemperature(IntPtr d, int sensor, out uint temp);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetPowerUsage(IntPtr d, out uint mw);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetEnforcedPowerLimit(IntPtr d, out uint mw);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetPowerManagementLimitConstraints(IntPtr d, out uint minMw, out uint maxMw);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetClockInfo(IntPtr d, int type, out uint mhz);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetUtilizationRates(IntPtr d, out NvmlUtil u);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetEncoderUtilization(IntPtr d, out uint util, out uint period);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetFanSpeed(IntPtr d, out uint speed);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetMemoryInfo(IntPtr d, out NvmlMem m);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetPerformanceState(IntPtr d, out int pstate);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetCurrentClocksThrottleReasons(IntPtr d, out ulong reasons);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetCurrPcieLinkGeneration(IntPtr d, out uint gen);
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] static extern int nvmlDeviceGetCurrPcieLinkWidth(IntPtr d, out uint width);
+
+        static readonly object LockObj = new object();
+        static bool _initAttempted = false;
+        static IntPtr _dev0 = IntPtr.Zero;
+        static string _driverVer = "";
+
+        public static bool TryReadGpu(GpuInfo nvGpu)
+        {
+            try
+            {
+                IntPtr dev;
+                lock (LockObj)
+                {
+                    if (!_initAttempted)
+                    {
+                        _initAttempted = true;
+                        if (nvmlInit_v2() == 0 && nvmlDeviceGetHandleByIndex_v2(0, out _dev0) == 0)
+                        {
+                            var sb = new StringBuilder(64);
+                            if (nvmlSystemGetDriverVersion(sb, 64) == 0) _driverVer = sb.ToString().Trim();
+                        }
+                    }
+                    dev = _dev0;
+                }
+                if (dev == IntPtr.Zero) return false;
+
+                if (!string.IsNullOrEmpty(_driverVer)) nvGpu.DriverVersion = _driverVer;
+                uint temp; if (nvmlDeviceGetTemperature(dev, 0, out temp) == 0) nvGpu.TempC = temp;
+                uint mw; if (nvmlDeviceGetPowerUsage(dev, out mw) == 0) nvGpu.PowerDrawW = Math.Round(mw / 1000.0, 2);
+                uint pl; if (nvmlDeviceGetEnforcedPowerLimit(dev, out pl) == 0) nvGpu.PowerLimitW = Math.Round(pl / 1000.0, 1);
+                uint minMw, maxMw; if (nvmlDeviceGetPowerManagementLimitConstraints(dev, out minMw, out maxMw) == 0) nvGpu.PowerMaxW = Math.Round(maxMw / 1000.0, 1);
+                uint gr; if (nvmlDeviceGetClockInfo(dev, 0, out gr) == 0) nvGpu.ClockMHz = (int)gr;
+                uint mc; if (nvmlDeviceGetClockInfo(dev, 2, out mc) == 0) nvGpu.MemClockMHz = (int)mc;
+                NvmlUtil ut; if (nvmlDeviceGetUtilizationRates(dev, out ut) == 0) nvGpu.UtilPct = (int)ut.gpu;
+                uint eu, ep; if (nvmlDeviceGetEncoderUtilization(dev, out eu, out ep) == 0) nvGpu.EncPct = (int)eu;
+                uint fan; if (nvmlDeviceGetFanSpeed(dev, out fan) == 0) nvGpu.FanPct = (int)fan;
+                NvmlMem mem; if (nvmlDeviceGetMemoryInfo(dev, out mem) == 0) { nvGpu.VramTotalMB = (int)Math.Round(mem.total / 1048576.0); nvGpu.VramUsedMB = (int)Math.Round(mem.used / 1048576.0); }
+                int ps; if (nvmlDeviceGetPerformanceState(dev, out ps) == 0 && ps >= 0 && ps <= 15) nvGpu.PState = "P" + ps;
+                uint pg; if (nvmlDeviceGetCurrPcieLinkGeneration(dev, out pg) == 0) nvGpu.PcieGenCurrent = (int)pg;
+                uint pw; if (nvmlDeviceGetCurrPcieLinkWidth(dev, out pw) == 0) nvGpu.PcieWidthCurrent = (int)pw;
+                ulong thr;
+                if (nvmlDeviceGetCurrentClocksThrottleReasons(dev, out thr) == 0)
+                {
+                    nvGpu.ThrottleReasonHex = "0x" + thr.ToString("x16");
+                    nvGpu.IsThermallyThrottled = ((thr & 0x60UL) != 0);
+                }
+                return nvGpu.TempC.HasValue || nvGpu.PowerDrawW.HasValue;
+            }
+            catch { return false; }
+        }
+    }
+
+    internal static class NvidiaParseUtil
+    {
+        public static double? ParseD(string s)
         {
             double v;
             return double.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? (double?)v : null;
         }
-        static int? ParseI(string s)
+        public static int? ParseI(string s)
         {
             int v;
             if (int.TryParse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out v)) return v;

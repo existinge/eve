@@ -468,6 +468,7 @@ namespace Eve.Tests
 
             ChallengeLab.RunAll(Assert);
             VeritasTests.RunAll(Assert);
+            PropertyTests.RunAll(Assert);
 
             Console.WriteLine(string.Format("\nEVE LAB Summary: {0} passed, {1} failed. (All tests above are Simulation/Integration; run eve-cli on host for Physical Hardware validation.)", _pass, _fail));
             return _fail == 0 ? 0 : 1;

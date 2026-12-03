@@ -1277,9 +1277,9 @@ namespace Eve.Core
                 Meta = Meta, IsApplicable = cap.TotalRamGB > 0, ApplicabilityReason = "Checked available physical RAM and top process working sets.",
                 AlreadyOptimal = !pressure,
                 CheckOutcome = pressure ? CheckOutcome.Investigate : CheckOutcome.Passed,
-                MetricBadge = string.Format("{0:0.1} / {1:0.0} GB free", cap.AvailableRamGB, cap.TotalRamGB),
+                MetricBadge = string.Format("{0:0.0} / {1:0.0} GB free", cap.AvailableRamGB, cap.TotalRamGB),
                 ExcludedByUser = excludedByUser,
-                CurrentStateSummary = string.Format("{0:0.1} GB free ({1:0}%){2}", cap.AvailableRamGB, freePct, topStr),
+                CurrentStateSummary = string.Format("{0:0.0} GB free ({1:0}%){2}", cap.AvailableRamGB, freePct, topStr),
                 PlannedActionSummary = pressure ? "Investigate top RAM consumers before launching memory-intensive games" : "Healthy memory headroom"
             };
         }

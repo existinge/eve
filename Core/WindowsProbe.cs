@@ -13,6 +13,20 @@ namespace Eve.Core
     public class WindowsSystemProbe : ISystemProbe
     {
         public string ProviderKind { get { return "Live"; } }
+
+        readonly object _staticLock = new object();
+        bool _hasStaticCache = false;
+        CpuInfo _cachedCpu;
+        int _cachedRamSpeedMHz;
+        List<GpuInfo> _cachedGpus;
+        Dictionary<string, int> _cachedLetterToDisk;
+        Dictionary<int, Tuple<string, string, string>> _cachedDiskStatic;
+        Dictionary<int, bool?> _cachedTrim;
+
+        public void InvalidateStaticCache()
+        {
+            lock (_staticLock) _hasStaticCache = false;
+        }
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
         struct DEVMODE
         {
@@ -210,86 +224,191 @@ namespace Eve.Core
             }
             catch { }
 
-            // CPU via WMI
-            try
+            // CPU, RAM speed, static GPU list, & static Storage partition/TRIM mapping (cached once per probe instance)
+            Dictionary<string, int> letterToDisk;
+            Dictionary<int, Tuple<string, string, string>> diskStatic;
+            Dictionary<int, bool?> trimCache;
+            lock (_staticLock)
             {
-                using (var s = new ManagementObjectSearcher("SELECT Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, L3CacheSize, MaxClockSpeed FROM Win32_Processor"))
-                foreach (ManagementObject o in s.Get())
+                if (!_hasStaticCache)
                 {
-                    cap.Cpu.Name = (o["Name"] ?? "Unknown").ToString().Trim();
-                    string mfg = (o["Manufacturer"] ?? "").ToString();
-                    cap.Cpu.Vendor = mfg.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 ? "AMD"
-                        : (mfg.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0 ? "Intel" : "Unknown");
-                    cap.Cpu.PhysicalCores = Convert.ToInt32(o["NumberOfCores"] ?? 0);
-                    cap.Cpu.LogicalThreads = Convert.ToInt32(o["NumberOfLogicalProcessors"] ?? 0);
-                    cap.Cpu.HasSmt = cap.Cpu.LogicalThreads > cap.Cpu.PhysicalCores;
-                    cap.Cpu.L3CacheKB = Convert.ToInt32(o["L3CacheSize"] ?? 0);
-                    cap.Cpu.MaxClockMHz = Convert.ToInt32(o["MaxClockSpeed"] ?? 0);
-                    cap.Cpu.IsHybrid = cap.Cpu.Vendor == "Intel" && cap.Cpu.Name.IndexOf("12", StringComparison.Ordinal) >= 0 ||
-                                       (cap.Cpu.Vendor == "Intel" && (cap.Cpu.Name.Contains("13th") || cap.Cpu.Name.Contains("14th") || cap.Cpu.Name.Contains("Ultra")));
-                    break;
-                }
-            }
-            catch { }
+                    var cpuTmp = new CpuInfo();
+                    int ramTmp = 0;
+                    var gpusTmp = new List<GpuInfo>();
+                    var l2dTmp = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    var dStatTmp = new Dictionary<int, Tuple<string, string, string>>();
+                    var trimTmp = new Dictionary<int, bool?>();
 
-            // RAM speed via WMI
-            try
-            {
-                using (var s = new ManagementObjectSearcher("SELECT ConfiguredClockSpeed FROM Win32_PhysicalMemory"))
-                foreach (ManagementObject o in s.Get())
-                {
-                    int spd = Convert.ToInt32(o["ConfiguredClockSpeed"] ?? 0);
-                    if (spd > 0) { cap.RamSpeedMHz = spd; break; }
-                }
-            }
-            catch { }
+                    System.Threading.Tasks.Parallel.Invoke(
+                        () =>
+                        {
+                            try
+                            {
+                                using (var s = new ManagementObjectSearcher("SELECT Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, L3CacheSize, MaxClockSpeed FROM Win32_Processor"))
+                                foreach (ManagementObject o in s.Get())
+                                {
+                                    cpuTmp.Name = (o["Name"] ?? "Unknown").ToString().Trim();
+                                    string mfg = (o["Manufacturer"] ?? "").ToString();
+                                    cpuTmp.Vendor = mfg.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 ? "AMD"
+                                        : (mfg.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0 ? "Intel" : "Unknown");
+                                    cpuTmp.PhysicalCores = Convert.ToInt32(o["NumberOfCores"] ?? 0);
+                                    cpuTmp.LogicalThreads = Convert.ToInt32(o["NumberOfLogicalProcessors"] ?? 0);
+                                    cpuTmp.HasSmt = cpuTmp.LogicalThreads > cpuTmp.PhysicalCores;
+                                    cpuTmp.L3CacheKB = Convert.ToInt32(o["L3CacheSize"] ?? 0);
+                                    cpuTmp.MaxClockMHz = Convert.ToInt32(o["MaxClockSpeed"] ?? 0);
+                                    cpuTmp.IsHybrid = (cpuTmp.Vendor == "Intel" && cpuTmp.Name.IndexOf("12", StringComparison.Ordinal) >= 0) ||
+                                                      (cpuTmp.Vendor == "Intel" && (cpuTmp.Name.Contains("13th") || cpuTmp.Name.Contains("14th") || cpuTmp.Name.Contains("Ultra")));
+                                    break;
+                                }
+                            }
+                            catch { }
+                        },
+                        () =>
+                        {
+                            try
+                            {
+                                using (var s = new ManagementObjectSearcher("SELECT ConfiguredClockSpeed FROM Win32_PhysicalMemory"))
+                                foreach (ManagementObject o in s.Get())
+                                {
+                                    int spd = Convert.ToInt32(o["ConfiguredClockSpeed"] ?? 0);
+                                    if (spd > 0) { ramTmp = spd; break; }
+                                }
+                            }
+                            catch { }
+                        },
+                        () =>
+                        {
+                            try
+                            {
+                                using (var s = new ManagementObjectSearcher("SELECT Name, DriverVersion, AdapterCompatibility FROM Win32_VideoController"))
+                                foreach (ManagementObject o in s.Get())
+                                {
+                                    string name = (o["Name"] ?? "Unknown").ToString().Trim();
+                                    string vendor = name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0 ? "NVIDIA"
+                                        : (name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0 ? "AMD"
+                                        : (name.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0 ? "Intel" : "Unknown"));
+                                    bool isIgpu = (vendor == "Intel" && !name.Contains("Arc")) ||
+                                                  (vendor == "AMD" && (name.Equals("AMD Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase) || name.Contains("Vega 8") || name.Contains("780M")));
+                                    gpusTmp.Add(new GpuInfo
+                                    {
+                                        Name = name,
+                                        Vendor = vendor,
+                                        DriverVersion = (o["DriverVersion"] ?? "Unknown").ToString(),
+                                        IsIntegrated = isIgpu,
+                                        MsiCustomAffinity = vendor == "NVIDIA" ? CheckActiveGpuMsiCore("VEN_10DE") : (vendor == "AMD" ? CheckActiveGpuMsiCore("VEN_1002") : null)
+                                    });
+                                }
+                            }
+                            catch { }
+                        },
+                        () =>
+                        {
+                            try
+                            {
+                                using (var sPart = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage", "SELECT DriveLetter, DiskNumber FROM MSFT_Partition"))
+                                foreach (ManagementObject p in sPart.Get())
+                                {
+                                    var dlObj = p["DriveLetter"];
+                                    var dnObj = p["DiskNumber"];
+                                    if (dlObj != null && dnObj != null)
+                                    {
+                                        string dl = dlObj.ToString().Trim('\0', ' ');
+                                        int dn = Convert.ToInt32(dnObj);
+                                        if (!string.IsNullOrEmpty(dl) && dl != "\0") l2dTmp[dl] = dn;
+                                    }
+                                }
+                                using (var sDisk = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage", "SELECT DeviceId, FriendlyName, MediaType, BusType FROM MSFT_PhysicalDisk"))
+                                foreach (ManagementObject d in sDisk.Get())
+                                {
+                                    int idNum;
+                                    if (!int.TryParse((d["DeviceId"] ?? "").ToString(), out idNum)) continue;
+                                    string model = (d["FriendlyName"] ?? "").ToString().Trim();
+                                    int mt = d["MediaType"] != null ? Convert.ToInt32(d["MediaType"]) : 0;
+                                    int bt = d["BusType"] != null ? Convert.ToInt32(d["BusType"]) : 0;
+                                    string media = mt == 4 ? "SSD" : (mt == 3 ? "HDD" : (mt == 5 ? "SCM" : "Unknown"));
+                                    string bus = bt == 17 ? "NVMe" : (bt == 11 ? "SATA" : (bt == 7 ? "USB" : (bt == 10 ? "SAS" : "Unknown")));
+                                    dStatTmp[idNum] = Tuple.Create(model, media, bus);
+                                    trimTmp[idNum] = QueryDiskTrimSupported(idNum);
+                                }
+                            }
+                            catch { }
+                        });
 
-            // GPUs via WMI + optional nvidia-smi telemetry
-            try
-            {
-                using (var s = new ManagementObjectSearcher("SELECT Name, DriverVersion, AdapterCompatibility FROM Win32_VideoController"))
-                foreach (ManagementObject o in s.Get())
+                    _cachedCpu = cpuTmp;
+                    _cachedRamSpeedMHz = ramTmp;
+                    _cachedGpus = gpusTmp;
+                    _cachedLetterToDisk = l2dTmp;
+                    _cachedDiskStatic = dStatTmp;
+                    _cachedTrim = trimTmp;
+                    _hasStaticCache = true;
+                }
+
+                cap.Cpu = new CpuInfo
                 {
-                    string name = (o["Name"] ?? "Unknown").ToString().Trim();
-                    string compat = (o["AdapterCompatibility"] ?? "").ToString();
-                    string vendor = name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0 ? "NVIDIA"
-                        : (name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0 ? "AMD"
-                        : (name.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0 ? "Intel" : "Unknown"));
-                    bool isIgpu = (vendor == "Intel" && !name.Contains("Arc")) ||
-                                  (vendor == "AMD" && (name.Equals("AMD Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase) || name.Contains("Vega 8") || name.Contains("780M")));
-                    var g = new GpuInfo
+                    Name = _cachedCpu.Name, Vendor = _cachedCpu.Vendor, PhysicalCores = _cachedCpu.PhysicalCores,
+                    LogicalThreads = _cachedCpu.LogicalThreads, HasSmt = _cachedCpu.HasSmt, L3CacheKB = _cachedCpu.L3CacheKB,
+                    MaxClockMHz = _cachedCpu.MaxClockMHz, IsHybrid = _cachedCpu.IsHybrid
+                };
+                cap.RamSpeedMHz = _cachedRamSpeedMHz;
+                foreach (var g in _cachedGpus)
+                    cap.Gpus.Add(new GpuInfo { Name = g.Name, Vendor = g.Vendor, DriverVersion = g.DriverVersion, IsIntegrated = g.IsIntegrated, MsiCustomAffinity = g.MsiCustomAffinity });
+                letterToDisk = _cachedLetterToDisk;
+                diskStatic = _cachedDiskStatic;
+                trimCache = _cachedTrim;
+            }
+
+            // Collect live sensors, storage health, & Windows service telemetry concurrently (overlapping PDH wait with WMI!)
+            var diskHealth = new Dictionary<int, string>();
+            var auditedServices = new List<ServiceTelemetryInfo>();
+            System.Threading.Tasks.Parallel.Invoke(
+                () => SensorHub.CollectRelevant(cap),
+                () =>
+                {
+                    try
                     {
-                        Name = name,
-                        Vendor = vendor,
-                        DriverVersion = (o["DriverVersion"] ?? "Unknown").ToString(),
-                        IsIntegrated = isIgpu,
-                        MsiCustomAffinity = vendor == "NVIDIA" ? CheckActiveGpuMsiCore("VEN_10DE") : (vendor == "AMD" ? CheckActiveGpuMsiCore("VEN_1002") : null)
-                    };
-                    cap.Gpus.Add(g);
-                }
-            }
-            catch { }
-
-            // Enrich NVIDIA PCIe link & driver version when present, then run capability-driven vendor-independent SensorHub
-            var nvGpu = cap.Gpus.FirstOrDefault(g => g.Vendor == "NVIDIA");
-            if (nvGpu != null)
-            {
-                string rawPcie = RunHidden("nvidia-smi", "--query-gpu=driver_version,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader,nounits");
-                if (!string.IsNullOrEmpty(rawPcie))
-                {
-                    var p = rawPcie.Split(',').Select(x => x.Trim()).ToArray();
-                    if (p.Length >= 3)
-                    {
-                        nvGpu.DriverVersion = p[0];
-                        int iv;
-                        if (int.TryParse(p[1], out iv)) nvGpu.PcieGenCurrent = iv;
-                        if (int.TryParse(p[2], out iv)) nvGpu.PcieWidthCurrent = iv;
+                        using (var sDisk = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage", "SELECT DeviceId, HealthStatus FROM MSFT_PhysicalDisk"))
+                        foreach (ManagementObject d in sDisk.Get())
+                        {
+                            int idNum;
+                            if (!int.TryParse((d["DeviceId"] ?? "").ToString(), out idNum)) continue;
+                            int hs = d["HealthStatus"] != null ? Convert.ToInt32(d["HealthStatus"]) : 5;
+                            diskHealth[idNum] = hs == 0 ? "Healthy" : (hs == 1 ? "Warning" : (hs == 2 ? "Unhealthy" : "Unknown"));
+                        }
                     }
-                }
-            }
-
-            // Collect only relevant capability-driven sensor providers (Windows GPU Engine + NVIDIA/AMD/Intel as applicable)
-            SensorHub.CollectRelevant(cap);
+                    catch { }
+                },
+                () =>
+                {
+                    try
+                    {
+                        using (var ss = new ManagementObjectSearcher("SELECT Name, StartMode, State, ProcessId FROM Win32_Service WHERE Name='DiagTrack' OR Name='SysMain'"))
+                        foreach (ManagementObject o in ss.Get())
+                        {
+                            var stInfo = new ServiceTelemetryInfo
+                            {
+                                Name = (o["Name"] ?? "").ToString(),
+                                StartMode = (o["StartMode"] ?? "Unknown").ToString(),
+                                State = (o["State"] ?? "Unknown").ToString(),
+                                ProcessId = o["ProcessId"] != null ? Convert.ToInt32(o["ProcessId"]) : 0
+                            };
+                            if (stInfo.ProcessId > 0)
+                            {
+                                try
+                                {
+                                    using (var sp = Process.GetProcessById(stInfo.ProcessId))
+                                    {
+                                        stInfo.WorkingSetMB = Math.Round(sp.WorkingSet64 / 1048576.0, 1);
+                                        stInfo.CpuSeconds = Math.Round(sp.TotalProcessorTime.TotalSeconds, 1);
+                                    }
+                                }
+                                catch { }
+                            }
+                            auditedServices.Add(stInfo);
+                        }
+                    }
+                    catch { }
+                });
+            cap.AuditedServices.AddRange(auditedServices);
 
             if (cap.PrimaryGpu != null && (cap.PrimaryGpu.IsThermallyThrottled == true || (cap.PrimaryGpu.TempC.HasValue && cap.PrimaryGpu.TempC.Value >= 83.0)))
                 cap.IsThermallyConstrained = true;
@@ -316,48 +435,22 @@ namespace Eve.Core
             }
             catch { }
 
-            // Storage (never hardcodes SSD or Healthy — queries Windows Storage WMI + IOCTL TRIM capability, falling back to Unknown)
+            // Storage volumes combined with cached static disk metadata + live health
             try
             {
-                var letterToDisk = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                var diskInfo = new Dictionary<int, Tuple<string, string, string, string>>();
-                try
-                {
-                    using (var sPart = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage", "SELECT DriveLetter, DiskNumber FROM MSFT_Partition"))
-                    foreach (ManagementObject p in sPart.Get())
-                    {
-                        var dlObj = p["DriveLetter"];
-                        var dnObj = p["DiskNumber"];
-                        if (dlObj != null && dnObj != null)
-                        {
-                            string dl = dlObj.ToString().Trim('\0', ' ');
-                            int dn = Convert.ToInt32(dnObj);
-                            if (!string.IsNullOrEmpty(dl) && dl != "\0") letterToDisk[dl] = dn;
-                        }
-                    }
-                    using (var sDisk = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage", "SELECT DeviceId, FriendlyName, MediaType, BusType, HealthStatus FROM MSFT_PhysicalDisk"))
-                    foreach (ManagementObject d in sDisk.Get())
-                    {
-                        int idNum;
-                        if (!int.TryParse((d["DeviceId"] ?? "").ToString(), out idNum)) continue;
-                        string model = (d["FriendlyName"] ?? "").ToString().Trim();
-                        int mt = d["MediaType"] != null ? Convert.ToInt32(d["MediaType"]) : 0;
-                        int bt = d["BusType"] != null ? Convert.ToInt32(d["BusType"]) : 0;
-                        int hs = d["HealthStatus"] != null ? Convert.ToInt32(d["HealthStatus"]) : 5;
-                        string media = mt == 4 ? "SSD" : (mt == 3 ? "HDD" : (mt == 5 ? "SCM" : "Unknown"));
-                        string bus = bt == 17 ? "NVMe" : (bt == 11 ? "SATA" : (bt == 7 ? "USB" : (bt == 10 ? "SAS" : "Unknown")));
-                        string health = hs == 0 ? "Healthy" : (hs == 1 ? "Warning" : (hs == 2 ? "Unhealthy" : "Unknown"));
-                        diskInfo[idNum] = Tuple.Create(model, media, bus, health);
-                    }
-                }
-                catch { }
-
                 foreach (var di in DriveInfo.GetDrives().Where(d => d.IsReady && d.DriveType == DriveType.Fixed))
                 {
                     string dl = di.Name.Substring(0, 1);
                     int dn = -1;
-                    Tuple<string, string, string, string> meta = null;
-                    if (letterToDisk.TryGetValue(dl, out dn)) diskInfo.TryGetValue(dn, out meta);
+                    Tuple<string, string, string> meta = null;
+                    string health = "Unknown";
+                    bool? trimSup = null;
+                    if (letterToDisk.TryGetValue(dl, out dn))
+                    {
+                        diskStatic.TryGetValue(dn, out meta);
+                        string h; if (diskHealth.TryGetValue(dn, out h)) health = h;
+                        trimCache.TryGetValue(dn, out trimSup);
+                    }
                     cap.Drives.Add(new StorageInfo
                     {
                         DriveLetter = dl,
@@ -365,8 +458,8 @@ namespace Eve.Core
                         Model = meta != null ? meta.Item1 : "",
                         MediaType = meta != null ? meta.Item2 : "Unknown",
                         BusType = meta != null ? meta.Item3 : "Unknown",
-                        HealthStatus = meta != null ? meta.Item4 : "Unknown",
-                        TrimSupported = dn >= 0 ? QueryDiskTrimSupported(dn) : null,
+                        HealthStatus = health,
+                        TrimSupported = trimSup,
                         SizeGB = Math.Round(di.TotalSize / 1073741824.0, 1),
                         FreeGB = Math.Round(di.AvailableFreeSpace / 1073741824.0, 1)
                     });
@@ -459,36 +552,6 @@ namespace Eve.Core
 
             var dt = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Services\DiagTrack", "Start");
             cap.Os.DiagTrackDisabled = dt is int ? ((int)dt == 4) : (bool?)null;
-
-            // Live service resource telemetry (never recommends disabling an idle/stopped service purely because Start!=4)
-            try
-            {
-                using (var ss = new ManagementObjectSearcher("SELECT Name, StartMode, State, ProcessId FROM Win32_Service WHERE Name='DiagTrack' OR Name='SysMain'"))
-                foreach (ManagementObject o in ss.Get())
-                {
-                    var stInfo = new ServiceTelemetryInfo
-                    {
-                        Name = (o["Name"] ?? "").ToString(),
-                        StartMode = (o["StartMode"] ?? "Unknown").ToString(),
-                        State = (o["State"] ?? "Unknown").ToString(),
-                        ProcessId = o["ProcessId"] != null ? Convert.ToInt32(o["ProcessId"]) : 0
-                    };
-                    if (stInfo.ProcessId > 0)
-                    {
-                        try
-                        {
-                            using (var sp = Process.GetProcessById(stInfo.ProcessId))
-                            {
-                                stInfo.WorkingSetMB = Math.Round(sp.WorkingSet64 / 1048576.0, 1);
-                                stInfo.CpuSeconds = Math.Round(sp.TotalProcessorTime.TotalSeconds, 1);
-                            }
-                        }
-                        catch { }
-                    }
-                    cap.AuditedServices.Add(stInfo);
-                }
-            }
-            catch { }
 
             // DirectX UserGpuPreferences (per-app + Win11 22H2+ global DirectXUserGlobalSettings)
             try

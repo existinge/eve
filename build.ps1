@@ -20,7 +20,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "[3/4] Building Eve.Tests.exe..." -ForegroundColor Cyan
 & $csc /nologo /target:exe /optimize+ /out:"$root\Eve.Tests.exe" `
     /r:"$root\Eve.Core.dll" /r:System.dll /r:System.Core.dll /r:System.Web.Extensions.dll `
-    "$root\Tests\TestRunner.cs" "$root\Tests\ChallengeLab.cs" "$root\Tests\VeritasTests.cs"
+    "$root\Tests\TestRunner.cs" "$root\Tests\ChallengeLab.cs" "$root\Tests\VeritasTests.cs" "$root\Tests\PropertyTests.cs"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # Embed official EVE Precision-Light PNG & 14 dark/light tray state ICOs into EVE.exe (100% portable!)

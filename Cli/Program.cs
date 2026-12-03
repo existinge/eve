@@ -128,10 +128,10 @@ namespace Eve.Cli
                     if (jsonOut) { Console.WriteLine(js.Serialize(new { Session = sess, Comparison = cmp })); return 0; }
                     Console.WriteLine("EVE [WORKLOAD CAPTURE] — " + sess.ProcessName + " (" + sess.Resolution + " @ " + sess.RefreshHz + "Hz · " + sess.QualityContext + ")");
                     Console.WriteLine(string.Format("  Samples: {0} frames over {1:0.0}s · Source: {2}", sess.SampleCount, sess.DurationSeconds, sess.DataSource));
-                    Console.WriteLine(string.Format("  Avg FPS: {0:0.0} ({1:0.2} ms) · 1% Low: {2:0.0} FPS (P99 {3:0.2} ms) · 0.1% Low: {4:0.0} FPS",
+                    Console.WriteLine(string.Format("  Avg FPS: {0:0.0} ({1:0.00} ms) · 1% Low: {2:0.0} FPS (P99 {3:0.00} ms) · 0.1% Low: {4:0.0} FPS",
                         sess.AvgFps, sess.AvgFrameTimeMs, sess.Low1PctFps, sess.P99Ms, sess.Low01PctFps));
                     Console.WriteLine(string.Format("  Method: {0}", sess.LowFpsMethod));
-                    Console.WriteLine(string.Format("  Stalls (>33ms / >50ms): {0} / {1} · StdDev: {2:0.2} ms{3}",
+                    Console.WriteLine(string.Format("  Stalls (>33ms / >50ms): {0} / {1} · StdDev: {2:0.00} ms{3}",
                         sess.StallCount33Ms, sess.SevereStallCount50Ms, sess.FrameTimeStdDevMs,
                         sess.GpuBoundPct.HasValue ? (" · GPU Busy: " + sess.GpuBoundPct.Value.ToString("0.0") + "%") : ""));
                     if (sess.ConfoundingFactors.Count > 0)

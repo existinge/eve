@@ -595,19 +595,43 @@ namespace Eve.Core
             }
         }
 
+        static void AppendToken(StringBuilder sb, string val)
+        {
+            string s = val ?? "";
+            sb.Append(s.Length).Append(':').Append(s).Append(';');
+        }
+
+        // Injective length-prefixed canonical serializer (prevents delimiter collision across arbitrary field values)
         internal static string CanonicalImmutable(JournalSession s)
         {
             var sb = new StringBuilder();
-            sb.Append("j").Append(s.SchemaVersion).Append('|').Append(s.SessionId).Append('|').Append(s.ManifestId)
-              .Append('|').Append(s.HostId).Append('|').Append(s.UserSid).Append('|').Append(s.CreatedUtc);
-            foreach (var e in s.Entries)
+            sb.Append("j").Append(s.SchemaVersion).Append(';');
+            AppendToken(sb, s.SessionId);
+            AppendToken(sb, s.ManifestId);
+            AppendToken(sb, s.HostId);
+            AppendToken(sb, s.UserSid);
+            AppendToken(sb, s.CreatedUtc);
+            int n = s.Entries != null ? s.Entries.Count : 0;
+            sb.Append(n).Append(';');
+            if (s.Entries != null)
             {
-                sb.Append('\n').Append(e.Seq).Append('|').Append(e.RuleId).Append('|').Append(e.OpKind)
-                  .Append('|').Append(e.Hive).Append('|').Append(e.SubKey).Append('|').Append(e.ValueName)
-                  .Append('|').Append(e.View).Append('|').Append(e.ExistedBefore ? 1 : 0)
-                  .Append('|').Append(e.OriginalKind).Append('|').Append(e.OriginalEncoded)
-                  .Append('|').Append(e.NewKind).Append('|').Append(e.NewEncoded)
-                  .Append('|').Append(e.PreviousPlanGuid).Append('|').Append(e.NewPlanGuid);
+                foreach (var e in s.Entries)
+                {
+                    sb.Append(e.Seq).Append(';');
+                    AppendToken(sb, e.RuleId);
+                    AppendToken(sb, e.OpKind);
+                    AppendToken(sb, e.Hive);
+                    AppendToken(sb, e.SubKey);
+                    AppendToken(sb, e.ValueName);
+                    AppendToken(sb, e.View);
+                    sb.Append(e.ExistedBefore ? 1 : 0).Append(';');
+                    AppendToken(sb, e.OriginalKind);
+                    AppendToken(sb, e.OriginalEncoded);
+                    AppendToken(sb, e.NewKind);
+                    AppendToken(sb, e.NewEncoded);
+                    AppendToken(sb, e.PreviousPlanGuid);
+                    AppendToken(sb, e.NewPlanGuid);
+                }
             }
             return sb.ToString();
         }
@@ -615,9 +639,16 @@ namespace Eve.Core
         internal static string CanonicalFullState(JournalSession s)
         {
             var sb = new StringBuilder(CanonicalImmutable(s));
-            sb.Append("||").Append(s.State);
-            foreach (var e in s.Entries)
-                sb.Append('|').Append(e.Seq).Append(':').Append(e.Status).Append(':').Append(e.Error);
+            AppendToken(sb, s.State);
+            if (s.Entries != null)
+            {
+                foreach (var e in s.Entries)
+                {
+                    sb.Append(e.Seq).Append(';');
+                    AppendToken(sb, e.Status);
+                    AppendToken(sb, e.Error);
+                }
+            }
             return sb.ToString();
         }
 

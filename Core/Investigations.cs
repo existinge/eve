@@ -518,7 +518,7 @@ namespace Eve.Core
 
             var cap = model.Capabilities;
             double freePct = cap.TotalRamGB > 0 ? (cap.AvailableRamGB / cap.TotalRamGB) * 100.0 : 100.0;
-            res.SupportingEvidence.Add(string.Format("Available RAM: {0:0.1} / {1:0.0} GB ({2:0}% free)", cap.AvailableRamGB, cap.TotalRamGB, freePct));
+            res.SupportingEvidence.Add(string.Format("Available RAM: {0:0.0} / {1:0.0} GB ({2:0}% free)", cap.AvailableRamGB, cap.TotalRamGB, freePct));
 
             var top = cap.TopMemoryProcesses.Take(4).ToList();
             foreach (var p in top)
@@ -528,7 +528,7 @@ namespace Eve.Core
             if (!pressure)
             {
                 res.OutcomeKind = InvestigationOutcomeKind.ReasonableBehaviorConfirmed;
-                res.Conclusion = string.Format("Memory headroom is healthy ({0:0.1} GB free). Background apps are not causing memory pressure.", cap.AvailableRamGB);
+                res.Conclusion = string.Format("Memory headroom is healthy ({0:0.0} GB free). Background apps are not causing memory pressure.", cap.AvailableRamGB);
                 res.TerminationReason = "Sufficient physical memory available.";
             }
             else
@@ -538,8 +538,8 @@ namespace Eve.Core
                     res.AttributedCauses.Add(string.Format("{0} using {1:0} MB across {2} process(es)", h.ProcessName, h.TotalWorkingSetMB, h.InstanceCount));
                 res.OutcomeKind = InvestigationOutcomeKind.UserAuthorizationRequired;
                 res.Conclusion = hogs.Count > 0
-                    ? "Low available memory (" + cap.AvailableRamGB.ToString("0.1") + " GB free) driven primarily by " + string.Join(", ", hogs.Select(h => h.ProcessName + " (" + h.TotalWorkingSetMB.ToString("0") + " MB)")) + ". Closing unused browser tabs/apps before gaming will prevent paging stalls."
-                    : "Low available memory (" + cap.AvailableRamGB.ToString("0.1") + " GB free); close unused background apps before gaming.";
+                    ? "Low available memory (" + cap.AvailableRamGB.ToString("0.0") + " GB free) driven primarily by " + string.Join(", ", hogs.Select(h => h.ProcessName + " (" + h.TotalWorkingSetMB.ToString("0") + " MB)")) + ". Closing unused browser tabs/apps before gaming will prevent paging stalls."
+                    : "Low available memory (" + cap.AvailableRamGB.ToString("0.0") + " GB free); close unused background apps before gaming.";
                 res.TerminationReason = "Memory consumers identified; EVE never terminates user browsers automatically.";
             }
 
@@ -548,7 +548,7 @@ namespace Eve.Core
             {
                 double commitUsed = Math.Max(0, cap.TotalCommitLimitGB - cap.AvailableCommitGB);
                 double commitPct = (commitUsed / cap.TotalCommitLimitGB) * 100.0;
-                res.SupportingEvidence.Add(string.Format("Virtual commit charge: {0:0.1} / {1:0.1} GB ({2:0}%)", commitUsed, cap.TotalCommitLimitGB, commitPct));
+                res.SupportingEvidence.Add(string.Format("Virtual commit charge: {0:0.0} / {1:0.0} GB ({2:0}%)", commitUsed, cap.TotalCommitLimitGB, commitPct));
                 if (commitPct >= 85.0)
                     res.AttributedCauses.Add(string.Format("High commit charge ({0:0}%) near pagefile limit — risk of allocation stutters", commitPct));
             }

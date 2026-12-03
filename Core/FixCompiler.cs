@@ -156,19 +156,39 @@ namespace Eve.Core
         static long ToUnixMs(DateTime utc) { return (long)(utc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds; }
         public static long NowMs() { return ToUnixMs(UtcNow()); }
 
-        static string Canonical(ExecutionManifest m)
+        static void AppendToken(StringBuilder sb, string val)
+        {
+            string s = val ?? "";
+            sb.Append(s.Length).Append(':').Append(s).Append(';');
+        }
+
+        // Injective length-prefixed canonical serializer (prevents delimiter collision attacks)
+        public static string Canonical(ExecutionManifest m)
         {
             var sb = new StringBuilder();
-            sb.Append("v").Append(m.SchemaVersion).Append('|').Append(m.Purpose).Append('|').Append(m.TargetSessionId)
-              .Append('|').Append(m.ManifestId).Append('|').Append(m.CreatedUnixMs).Append('|').Append(m.ExpiresUnixMs)
-              .Append('|').Append(m.Nonce).Append('|').Append(m.ConfigSignature).Append('|').Append(m.HostId).Append('|').Append(m.TargetUserSid)
-              .Append('|').Append(m.RequiresElevation ? 1 : 0).Append('|').Append(m.DryRun ? 1 : 0);
-            foreach (var op in m.Operations)
+            sb.Append("v").Append(m.SchemaVersion).Append(';');
+            AppendToken(sb, m.Purpose);
+            AppendToken(sb, m.TargetSessionId);
+            AppendToken(sb, m.ManifestId);
+            sb.Append(m.CreatedUnixMs).Append(';').Append(m.ExpiresUnixMs).Append(';');
+            AppendToken(sb, m.Nonce);
+            AppendToken(sb, m.ConfigSignature);
+            AppendToken(sb, m.HostId);
+            AppendToken(sb, m.TargetUserSid);
+            sb.Append(m.RequiresElevation ? 1 : 0).Append(';').Append(m.DryRun ? 1 : 0).Append(';');
+            sb.Append(m.Operations != null ? m.Operations.Count : 0).Append(';');
+            if (m.Operations != null)
             {
-                sb.Append("\n").Append(op.RuleId).Append(':').Append(op.ExecutionOrder).Append(':').Append((int)op.Group).Append(':')
-                  .Append(op.RequiresAdmin ? 1 : 0).Append(':').Append(op.RequiresRestart ? 1 : 0).Append(':').Append(op.HasExplicitSelection ? 1 : 0).Append(':');
-                if (op.SelectedSubItemIds != null)
-                    sb.Append(string.Join(",", op.SelectedSubItemIds.OrderBy(x => x, StringComparer.Ordinal)));
+                foreach (var op in m.Operations)
+                {
+                    AppendToken(sb, op.RuleId);
+                    sb.Append(op.ExecutionOrder).Append(';').Append((int)op.Group).Append(';')
+                      .Append(op.RequiresAdmin ? 1 : 0).Append(';').Append(op.RequiresRestart ? 1 : 0).Append(';')
+                      .Append(op.HasExplicitSelection ? 1 : 0).Append(';');
+                    var orderedSubs = (op.SelectedSubItemIds ?? new List<string>()).OrderBy(x => x, StringComparer.Ordinal).ToList();
+                    sb.Append(orderedSubs.Count).Append(';');
+                    foreach (var sub in orderedSubs) AppendToken(sb, sub);
+                }
             }
             return sb.ToString();
         }
@@ -235,17 +255,6 @@ namespace Eve.Core
                 if (ev.SuppressedByReconciliation) { Reject(manifest, id, "Suppressed by cross-system reconciliation: " + ev.SuppressionReason); continue; }
                 if (ev.Meta.Class == InterventionClass.Guided) { Reject(manifest, id, "Guided observation/hardware item — cannot be auto-mutated."); continue; }
 
-                // Bidirectional conflict validation against everything already accepted
-                string conflictWith = null;
-                foreach (var a in accepted)
-                {
-                    RuleEvaluation ae = acceptedEvals[a.RuleId];
-                    bool c1 = ev.Meta.ConflictsWith != null && ev.Meta.ConflictsWith.Contains(a.RuleId, StringComparer.OrdinalIgnoreCase);
-                    bool c2 = ae.Meta.ConflictsWith != null && ae.Meta.ConflictsWith.Contains(ev.Meta.Id, StringComparer.OrdinalIgnoreCase);
-                    if (c1 || c2) { conflictWith = a.RuleId; break; }
-                }
-                if (conflictWith != null) { Reject(manifest, id, "Conflicts with " + conflictWith + " in this manifest."); continue; }
-
                 var item = new CompiledFixItem
                 {
                     RuleId = ev.Meta.Id,
@@ -279,29 +288,58 @@ namespace Eve.Core
                 acceptedEvals[item.RuleId] = ev;
             }
 
-            // Prerequisites: satisfied by another accepted op OR by an already-optimal current state. Cascade rejections.
-            bool changed = true;
-            while (changed)
+            // Prerequisites + Conflicts fixed-point closure:
+            // Prune unsatisfied prerequisites FIRST so doomed candidates cannot falsely reject valid non-conflicting rules.
+            bool stable = false;
+            while (!stable)
             {
-                changed = false;
-                foreach (var a in accepted.ToList())
+                stable = true;
+                bool changed = true;
+                while (changed)
                 {
-                    foreach (string p in (acceptedEvals[a.RuleId].Meta.Prerequisites ?? new string[0]))
+                    changed = false;
+                    foreach (var a in accepted.ToList())
                     {
-                        bool inManifest = accepted.Any(x => x.RuleId.Equals(p, StringComparison.OrdinalIgnoreCase));
-                        RuleEvaluation pe;
-                        bool alreadyOk = evalById.TryGetValue(p, out pe) && pe.AlreadyOptimal;
-                        if (!inManifest && !alreadyOk)
+                        foreach (string p in (acceptedEvals[a.RuleId].Meta.Prerequisites ?? new string[0]))
                         {
-                            Reject(manifest, a.RuleId, "Prerequisite not satisfied: " + p);
-                            accepted.Remove(a);
-                            acceptedEvals.Remove(a.RuleId);
-                            changed = true;
-                            break;
+                            bool inManifest = accepted.Any(x => x.RuleId.Equals(p, StringComparison.OrdinalIgnoreCase));
+                            RuleEvaluation pe;
+                            bool alreadyOk = evalById.TryGetValue(p, out pe) && pe.AlreadyOptimal;
+                            if (!inManifest && !alreadyOk)
+                            {
+                                Reject(manifest, a.RuleId, "Prerequisite not satisfied: " + p);
+                                accepted.Remove(a);
+                                acceptedEvals.Remove(a.RuleId);
+                                changed = true;
+                                stable = false;
+                                break;
+                            }
                         }
+                        if (changed) break;
                     }
-                    if (changed) break;
                 }
+
+                var kept = new List<CompiledFixItem>();
+                foreach (var cand in accepted)
+                {
+                    RuleEvaluation ev = acceptedEvals[cand.RuleId];
+                    string conflictWith = null;
+                    foreach (var a in kept)
+                    {
+                        RuleEvaluation ae = acceptedEvals[a.RuleId];
+                        bool c1 = ev.Meta.ConflictsWith != null && ev.Meta.ConflictsWith.Contains(a.RuleId, StringComparer.OrdinalIgnoreCase);
+                        bool c2 = ae.Meta.ConflictsWith != null && ae.Meta.ConflictsWith.Contains(ev.Meta.Id, StringComparer.OrdinalIgnoreCase);
+                        if (c1 || c2) { conflictWith = a.RuleId; break; }
+                    }
+                    if (conflictWith != null)
+                    {
+                        Reject(manifest, cand.RuleId, "Conflicts with " + conflictWith + " in this manifest.");
+                        acceptedEvals.Remove(cand.RuleId);
+                        stable = false;
+                    }
+                    else kept.Add(cand);
+                }
+                accepted = kept;
             }
 
             // Deterministic topological ordering (Kahn): batch before isolated, then tier, then id.

@@ -389,12 +389,22 @@ namespace Eve.Core
 
             if (!string.Equals(baseline.ProcessName, followup.ProcessName, StringComparison.OrdinalIgnoreCase))
                 cmp.IncomparabilityReasons.Add("Different applications (" + baseline.ProcessName + " vs " + followup.ProcessName + ")");
-            if (!string.Equals(baseline.Resolution, followup.Resolution, StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(baseline.Resolution) || baseline.Resolution.Equals("Unknown", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(followup.Resolution) || followup.Resolution.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
+                cmp.IncomparabilityReasons.Add("Resolution was Unknown on one or both captures");
+            else if (!string.Equals(baseline.Resolution, followup.Resolution, StringComparison.OrdinalIgnoreCase))
                 cmp.IncomparabilityReasons.Add("Different resolutions (" + baseline.Resolution + " vs " + followup.Resolution + ")");
+            if (baseline.DisplayCount > 0 && followup.DisplayCount > 0 && baseline.DisplayCount != followup.DisplayCount)
+                cmp.IncomparabilityReasons.Add("Display topology count changed (" + baseline.DisplayCount + " -> " + followup.DisplayCount + ")");
+            if (baseline.RefreshHz > 0 && followup.RefreshHz > 0 && baseline.RefreshHz != followup.RefreshHz)
+                cmp.IncomparabilityReasons.Add("Display refresh rate changed (" + baseline.RefreshHz + " Hz -> " + followup.RefreshHz + " Hz)");
             if (!string.Equals(baseline.QualityContext, followup.QualityContext, StringComparison.OrdinalIgnoreCase))
                 cmp.IncomparabilityReasons.Add("Different quality labels (" + baseline.QualityContext + " vs " + followup.QualityContext + ")");
-            if (!string.IsNullOrEmpty(baseline.GpuDriverVersion) && !string.IsNullOrEmpty(followup.GpuDriverVersion) &&
-                !string.Equals(baseline.GpuDriverVersion, followup.GpuDriverVersion, StringComparison.OrdinalIgnoreCase))
+            bool hasBaseDrv = !string.IsNullOrWhiteSpace(baseline.GpuDriverVersion);
+            bool hasFolDrv = !string.IsNullOrWhiteSpace(followup.GpuDriverVersion);
+            if (hasBaseDrv != hasFolDrv)
+                cmp.IncomparabilityReasons.Add("GPU driver version missing on one capture");
+            else if (hasBaseDrv && !string.Equals(baseline.GpuDriverVersion, followup.GpuDriverVersion, StringComparison.OrdinalIgnoreCase))
                 cmp.IncomparabilityReasons.Add("GPU driver version changed (" + baseline.GpuDriverVersion + " -> " + followup.GpuDriverVersion + ")");
             if (!baseline.IsValidForComparison)
                 cmp.IncomparabilityReasons.Add("Baseline capture confounded: " + string.Join("; ", baseline.ConfoundingFactors));
@@ -407,6 +417,13 @@ namespace Eve.Core
             {
                 cmp.Verdict = VerificationOutcome.IncomparableWorkload;
                 cmp.Summary = "Captures are not directly comparable: " + string.Join("; ", cmp.IncomparabilityReasons);
+                return cmp;
+            }
+            if (double.IsNaN(baseline.AvgFps) || double.IsNaN(followup.AvgFps) || baseline.AvgFps <= 0 || followup.AvgFps <= 0 ||
+                double.IsNaN(baseline.Low1PctFps) || double.IsNaN(followup.Low1PctFps) || baseline.Low1PctFps <= 0 || followup.Low1PctFps <= 0)
+            {
+                cmp.Verdict = VerificationOutcome.InsufficientEvidence;
+                cmp.Summary = "Baseline or follow-up FPS metrics were non-positive or invalid.";
                 return cmp;
             }
 

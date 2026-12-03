@@ -39,21 +39,39 @@ namespace Eve.Core
         public static bool IsNewerVersion(string currentVersion, string candidateTag)
         {
             Version cur, cand;
-            if (!TryParseSemVer(currentVersion, out cur) || !TryParseSemVer(candidateTag, out cand))
+            string curPre, candPre;
+            if (!TryParseSemVer(currentVersion, out cur, out curPre) || !TryParseSemVer(candidateTag, out cand, out candPre))
                 return false;
-            return cand > cur;
+            int cmp = cand.CompareTo(cur);
+            if (cmp != 0) return cmp > 0;
+            bool curIsPre = !string.IsNullOrEmpty(curPre);
+            bool candIsPre = !string.IsNullOrEmpty(candPre);
+            if (curIsPre != candIsPre) return curIsPre && !candIsPre; // stable 3.2.0 > 3.2.0-alpha
+            if (curIsPre && candIsPre) return string.Compare(candPre, curPre, StringComparison.OrdinalIgnoreCase) > 0;
+            return false;
         }
 
         public static bool TryParseSemVer(string raw, out Version version)
         {
+            string pre;
+            return TryParseSemVer(raw, out version, out pre);
+        }
+
+        public static bool TryParseSemVer(string raw, out Version version, out string preRelease)
+        {
             version = null;
+            preRelease = "";
             if (string.IsNullOrWhiteSpace(raw)) return false;
             string s = raw.Trim();
             if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase)) s = s.Substring(1);
-            int dash = s.IndexOf('-');
-            if (dash > 0) s = s.Substring(0, dash);
             int plus = s.IndexOf('+');
             if (plus > 0) s = s.Substring(0, plus);
+            int dash = s.IndexOf('-');
+            if (dash > 0)
+            {
+                preRelease = s.Substring(dash + 1);
+                s = s.Substring(0, dash);
+            }
             string[] parts = s.Split('.');
             if (parts.Length == 2) s = s + ".0";
             return Version.TryParse(s, out version);
