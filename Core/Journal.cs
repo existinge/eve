@@ -601,10 +601,29 @@ namespace Eve.Core
             sb.Append(s.Length).Append(':').Append(s).Append(';');
         }
 
-        // Injective length-prefixed canonical serializer (prevents delimiter collision across arbitrary field values)
+        // Injective length-prefixed canonical serializer (v3) with read-only legacy v2 compatibility for existing on-disk journals
         internal static string CanonicalImmutable(JournalSession s)
         {
             var sb = new StringBuilder();
+            if (s.SchemaVersion == 2)
+            {
+                sb.Append("j").Append(s.SchemaVersion).Append('|').Append(s.SessionId).Append('|').Append(s.ManifestId)
+                  .Append('|').Append(s.HostId).Append('|').Append(s.UserSid).Append('|').Append(s.CreatedUtc);
+                if (s.Entries != null)
+                {
+                    foreach (var e in s.Entries)
+                    {
+                        sb.Append('\n').Append(e.Seq).Append('|').Append(e.RuleId).Append('|').Append(e.OpKind)
+                          .Append('|').Append(e.Hive).Append('|').Append(e.SubKey).Append('|').Append(e.ValueName)
+                          .Append('|').Append(e.View).Append('|').Append(e.ExistedBefore ? 1 : 0)
+                          .Append('|').Append(e.OriginalKind).Append('|').Append(e.OriginalEncoded)
+                          .Append('|').Append(e.NewKind).Append('|').Append(e.NewEncoded)
+                          .Append('|').Append(e.PreviousPlanGuid).Append('|').Append(e.NewPlanGuid);
+                    }
+                }
+                return sb.ToString();
+            }
+
             sb.Append("j").Append(s.SchemaVersion).Append(';');
             AppendToken(sb, s.SessionId);
             AppendToken(sb, s.ManifestId);
@@ -639,6 +658,15 @@ namespace Eve.Core
         internal static string CanonicalFullState(JournalSession s)
         {
             var sb = new StringBuilder(CanonicalImmutable(s));
+            if (s.SchemaVersion == 2)
+            {
+                sb.Append("||").Append(s.State);
+                if (s.Entries != null)
+                    foreach (var e in s.Entries)
+                        sb.Append('|').Append(e.Seq).Append(':').Append(e.Status).Append(':').Append(e.Error);
+                return sb.ToString();
+            }
+
             AppendToken(sb, s.State);
             if (s.Entries != null)
             {
@@ -663,7 +691,7 @@ namespace Eve.Core
             {
                 var s = new JournalSession
                 {
-                    SchemaVersion = 2,
+                    SchemaVersion = 3,
                     SessionId = sessionId,
                     ManifestId = string.IsNullOrEmpty(manifestId) ? sessionId : manifestId,
                     HostId = HostIdentity.HostId,
@@ -719,9 +747,9 @@ namespace Eve.Core
             try { s = Js.Deserialize<JournalSession>(payload); }
             catch (Exception ex) { throw new PersistenceException("Recovery journal is unreadable: " + ex.Message, ex); }
 
-            if (s == null || s.SchemaVersion != 2 || !string.Equals(s.SessionId, sessionId, StringComparison.Ordinal) ||
+            if (s == null || (s.SchemaVersion != 2 && s.SchemaVersion != 3) || !string.Equals(s.SessionId, sessionId, StringComparison.Ordinal) ||
                 string.IsNullOrEmpty(s.ManifestId) || s.Entries == null)
-                throw new PersistenceException("Recovery journal failed schema v2 validation.");
+                throw new PersistenceException("Recovery journal failed schema v2/v3 validation.");
 
             if (!string.Equals(s.HostId, HostIdentity.HostId, StringComparison.Ordinal))
                 throw new PersistenceException("Recovery journal belongs to a different Windows installation.");

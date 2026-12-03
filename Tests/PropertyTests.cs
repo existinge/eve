@@ -128,9 +128,9 @@ namespace Eve.Tests
                     if (!((string[])RegValueCodec.Decode(RegValueCodec.Encode(mv, RegistryValueKind.MultiString), RegistryValueKind.MultiString)).SequenceEqual(mv)) return false;
                     if (!((byte[])RegValueCodec.Decode(RegValueCodec.Encode(bv, RegistryValueKind.Binary), RegistryValueKind.Binary)).SequenceEqual(bv)) return false;
 
-                    // Delimiter-split injection immunity in Journal CanonicalImmutable
-                    var jA = new JournalSession { SchemaVersion = 2, SessionId = "s", Entries = new List<JournalEntry> { new JournalEntry { Seq = 1, SubKey = "a|b", ValueName = "c" } } };
-                    var jB = new JournalSession { SchemaVersion = 2, SessionId = "s", Entries = new List<JournalEntry> { new JournalEntry { Seq = 1, SubKey = "a", ValueName = "b|c" } } };
+                    // Delimiter-split injection immunity in Journal v3 CanonicalImmutable
+                    var jA = new JournalSession { SchemaVersion = 3, SessionId = "s", Entries = new List<JournalEntry> { new JournalEntry { Seq = 1, SubKey = "a|b", ValueName = "c" } } };
+                    var jB = new JournalSession { SchemaVersion = 3, SessionId = "s", Entries = new List<JournalEntry> { new JournalEntry { Seq = 1, SubKey = "a", ValueName = "b|c" } } };
                     if (RecoveryJournal.ComputeEntryAuthHmac(jA) == RecoveryJournal.ComputeEntryAuthHmac(jB)) return false;
 
                     // Any unauthorized arbitrary registry path must fail RecoveryPolicy
