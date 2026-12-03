@@ -188,6 +188,19 @@ namespace Eve.Core
                             SupportedEnvironments = "All Windows 10/11 GPUs",
                             CoveredByRuleIds = new[] { "display.capabilities", "gfx.hags_assessment" },
                             Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = true, PerformanceValidated = false }
+                        },
+                        new ExpectedCapability
+                        {
+                            CapabilityId = "gfx.fse_and_mpo",
+                            Name = "Fullscreen Optimizations & DWM Multi-Plane Overlay (MPO) integrity",
+                            StageNumber = 3,
+                            Applicability = "Windows 10/11 systems with global FSO or MPO registry overrides",
+                            RequiredContext = "GameConfigStore FSEBehaviorMode flags, Dwm OverlayTestMode",
+                            RequiredMeasurements = "HKCU GameConfigStore & HKLM Dwm registry state",
+                            ResolutionPathway = "Reversible restore of Windows default FSO/MPO presentation",
+                            SupportedEnvironments = "Windows 10/11",
+                            CoveredByRuleIds = new[] { "gfx.fullscreen_optimizations", "gfx.mpo_default" },
+                            Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = true, PerformanceValidated = false }
                         }
                     }
                 },
@@ -237,6 +250,19 @@ namespace Eve.Core
                             SupportedEnvironments = "Requires Admin storage query",
                             CoveredByRuleIds = new string[0],
                             Maturity = new CapabilityMaturity { Researched = true, Implemented = false }
+                        },
+                        new ExpectedCapability
+                        {
+                            CapabilityId = "storage.trim_policy",
+                            Name = "SSD NTFS TRIM policy (NtfsDisableDeleteNotify)",
+                            StageNumber = 4,
+                            Applicability = "Systems with SSD storage where TRIM was disabled",
+                            RequiredContext = "Fixed drive MediaType, NtfsDisableDeleteNotify",
+                            RequiredMeasurements = "HKLM Control\\FileSystem\\NtfsDisableDeleteNotify",
+                            ResolutionPathway = "Reversible HKLM restore of TRIM (NtfsDisableDeleteNotify=0)",
+                            SupportedEnvironments = "Windows 10/11 (Admin required to change)",
+                            CoveredByRuleIds = new[] { "storage.trim_enabler" },
+                            Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = true, PerformanceValidated = false }
                         }
                     }
                 },
@@ -367,9 +393,9 @@ namespace Eve.Core
                             Applicability = "Windows 10/11 with discovered game executables",
                             RequiredContext = "Discovered game executables, DirectX UserGpuPreferences",
                             RequiredMeasurements = "HKCU UserGpuPreferences registry",
-                            ResolutionPathway = "Automatic reversible HKCU per-game Flip-Model preference",
+                            ResolutionPathway = "Automatic reversible HKCU per-game & Win11 global windowed-game Flip-Model preference",
                             SupportedEnvironments = "Windows 10/11",
-                            CoveredByRuleIds = new[] { "gfx.directx_flip_model" },
+                            CoveredByRuleIds = new[] { "gfx.directx_flip_model", "gfx.windowed_game_optimizations" },
                             Maturity = new CapabilityMaturity { Researched = true, Implemented = true, UnitTested = true, SimulationTested = true, WindowsIntegrationTested = true, PhysicallyTested = true, PerformanceValidated = false }
                         },
                         new ExpectedCapability

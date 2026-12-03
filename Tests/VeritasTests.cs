@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32;
 using Eve.Core;
@@ -87,6 +89,7 @@ namespace Eve.Tests
             var origNow = FixCompiler.UtcNow;
             var origHost = HostIdentity.HostIdProvider;
             var origSid = HostIdentity.UserSidProvider;
+            var origElev = HostIdentity.ElevationSupportProvider;
             var origBoot = TrueTunerEngine.BootTimeProvider;
             var origLauncher = FixCompiler.WorkerLauncher;
 
@@ -95,6 +98,7 @@ namespace Eve.Tests
             FixCompiler.KeyProvider = () => testKey;
             HostIdentity.HostIdProvider = () => "testhost-0001";
             HostIdentity.UserSidProvider = () => "S-1-5-21-1001";
+            HostIdentity.ElevationSupportProvider = () => ElevationSupportKind.SplitTokenSameUser;
             DateTime fakeNow = new DateTime(2026, 12, 3, 12, 0, 0, DateTimeKind.Utc);
             FixCompiler.UtcNow = () => fakeNow;
             TrueTunerEngine.BootTimeProvider = () => fakeNow.AddHours(-2);
@@ -303,35 +307,33 @@ namespace Eve.Tests
                     "V13. Verify() with no session returns NotRun; RestartRequired preserved until post-session reboot",
                     string.Format("init={0} still={1} afterBoot={2}", initialVerify13, stillRestart, afterBootVerify));
 
-                // V14. Exact typed registry recovery (Binary, MultiString, ExpandString, QWord, Conflict preservation)
-                var m14 = new MockMutator();
+                // V14. Exact typed registry codec (Binary, MultiString, ExpandString, QWord, DWord) + authorized journal recovery
                 byte[] binOrig = new byte[] { 1, 2, 0xFF, 0x7A };
                 string[] multiOrig = new[] { "alpha", "beta", "gamma" };
-                m14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Bin", binOrig, RegistryValueKind.Binary, false);
-                m14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Multi", multiOrig, RegistryValueKind.MultiString, false);
-                m14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Exp", "%TEMP%\\eve", RegistryValueKind.ExpandString, false);
-                m14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Qw", 1234567890123L, RegistryValueKind.QWord, false);
+                bool codecOk =
+                    ((byte[])RegValueCodec.Decode(RegValueCodec.Encode(binOrig, RegistryValueKind.Binary), RegistryValueKind.Binary)).SequenceEqual(binOrig) &&
+                    ((string[])RegValueCodec.Decode(RegValueCodec.Encode(multiOrig, RegistryValueKind.MultiString), RegistryValueKind.MultiString)).SequenceEqual(multiOrig) &&
+                    Equals(RegValueCodec.Decode(RegValueCodec.Encode("%TEMP%\\eve", RegistryValueKind.ExpandString), RegistryValueKind.ExpandString), "%TEMP%\\eve") &&
+                    (long)RegValueCodec.Decode(RegValueCodec.Encode(1234567890123L, RegistryValueKind.QWord), RegistryValueKind.QWord) == 1234567890123L &&
+                    (int)RegValueCodec.Decode(RegValueCodec.Encode(42, RegistryValueKind.DWord), RegistryValueKind.DWord) == 42;
 
+                var m14 = new MockMutator();
+                m14.WriteRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", @"C:\Games\g14.exe", "AutoHDR=1;", RegistryValueKind.String, false);
                 var j14 = new RecoveryJournal(Path.Combine(testRoot, "j14"));
                 var jm14 = new JournalingMutator(m14);
                 using (var h14 = j14.BeginSession("mf-20261203-120000-e14e14", "S-1-5-21-1001"))
                 {
                     jm14.Active = h14;
-                    jm14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Bin", new byte[] { 9 }, RegistryValueKind.Binary, false);
-                    jm14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Multi", new[] { "x" }, RegistryValueKind.MultiString, false);
-                    jm14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Exp", "changed", RegistryValueKind.ExpandString, false);
-                    jm14.WriteRegistry(RegistryHive.CurrentUser, @"Software\EveTest", "Qw", 42L, RegistryValueKind.QWord, false);
+                    jm14.CurrentRuleId = "gfx.directx_flip_model";
+                    jm14.WriteRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", @"C:\Games\g14.exe", "AutoHDR=1;SwapEffectUpgradeEnable=1;", RegistryValueKind.String, false);
                     h14.SetState("Completed");
                 }
                 using (var hr14 = j14.OpenForRecovery("mf-20261203-120000-e14e14"))
                 {
                     var rb14 = JournalRollback.Run(hr14, m14);
-                    bool exactTypes = rb14.FullyRestored &&
-                        ((byte[])m14.Reg[RegistryHive.CurrentUser + @"\Software\EveTest\Bin"]).SequenceEqual(binOrig) &&
-                        ((string[])m14.Reg[RegistryHive.CurrentUser + @"\Software\EveTest\Multi"]).SequenceEqual(multiOrig) &&
-                        m14.RegKind[RegistryHive.CurrentUser + @"\Software\EveTest\Exp"] == RegistryValueKind.ExpandString &&
-                        (long)m14.Reg[RegistryHive.CurrentUser + @"\Software\EveTest\Qw"] == 1234567890123L;
-                    assert(exactTypes, "V14. Exact typed registry recovery preserves Binary, MultiString, ExpandString, and QWord", "");
+                    bool exactTypes = codecOk && rb14.FullyRestored &&
+                        Equals(m14.Reg[RegistryHive.CurrentUser + @"\Software\Microsoft\DirectX\UserGpuPreferences\C:\Games\g14.exe"], "AutoHDR=1;");
+                    assert(exactTypes, "V14. Exact typed registry recovery preserves Binary, MultiString, ExpandString, QWord, and authorized journal restore", "");
                 }
 
                 // V15. DirectXFlipModelRule preserves existing GpuPreference=1 & custom flags without forcing GpuPreference=2
@@ -387,6 +389,204 @@ namespace Eve.Tests
                        parsedQuoted.Length == 3 && parsedQuoted[0] == "r5,apex.exe" && parsedSess.SampleCount == 1 &&
                        !cmp18.AttributableToEve && cmp18.Limitations.Any(l => l.Contains("preliminary")),
                     "V18. Experimental timer rule requires workload variance; quoted CSV parses safely and comparison denies unproven causation", "");
+
+                // === PROJECT VERITAS FINAL CLOSURE & REAL WINDOWS INTEGRATION TESTS (V19-V25) ===
+
+                // V19. Unauthorized recovery journal operations & forged checksums without valid HMAC are rejected
+                var j19 = new RecoveryJournal(Path.Combine(testRoot, "j19"));
+                var forgedEntry = new JournalEntry
+                {
+                    Seq = 1, RuleId = "os.game_mode", OpKind = "Registry", Hive = "HKLM",
+                    SubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe",
+                    ValueName = "Debugger", NewKind = "String", NewEncoded = "calc.exe"
+                };
+                string polErr19;
+                bool rejectedArbitraryPath = !RecoveryPolicy.ValidateEntry(forgedEntry, out polErr19);
+
+                var forgedSess = new JournalSession
+                {
+                    SchemaVersion = 2, SessionId = "mf-20261203-120000-f19f19", ManifestId = "mf-20261203-120000-f19f19",
+                    HostId = HostIdentity.HostId, UserSid = HostIdentity.UserSid, CreatedUtc = fakeNow.ToString("o"),
+                    State = "Completed", Entries = new List<JournalEntry> { forgedEntry }
+                };
+                forgedSess.EntryAuthHmac = RecoveryJournal.ComputeEntryAuthHmac(forgedSess);
+                forgedSess.SessionHmac = RecoveryJournal.ComputeSessionHmac(forgedSess);
+                DurableFile.WriteChecksummed(j19.SessionPath(forgedSess.SessionId), new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(forgedSess));
+                bool loadRejectedUnauthorized = false;
+                try { j19.Load(forgedSess.SessionId); }
+                catch (PersistenceException) { loadRejectedUnauthorized = true; }
+
+                // Also verify a journal with valid SHA-256 + authorized rule/path but forged/missing HMAC is rejected
+                var validPathForgedHmac = new JournalSession
+                {
+                    SchemaVersion = 2, SessionId = "mf-20261203-120000-a19a19", ManifestId = "mf-20261203-120000-a19a19",
+                    HostId = HostIdentity.HostId, UserSid = HostIdentity.UserSid, CreatedUtc = fakeNow.ToString("o"),
+                    State = "Completed",
+                    Entries = new List<JournalEntry> { new JournalEntry { Seq = 1, RuleId = "os.game_mode", OpKind = "Registry", Hive = "HKCU", SubKey = @"Software\Microsoft\GameBar", ValueName = "AllowAutoGameMode", NewKind = "DWord", NewEncoded = "1" } },
+                    EntryAuthHmac = "0000", SessionHmac = "0000"
+                };
+                DurableFile.WriteChecksummed(j19.SessionPath(validPathForgedHmac.SessionId), new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(validPathForgedHmac));
+                bool loadRejectedBadHmac = false;
+                try { j19.Load(validPathForgedHmac.SessionId); }
+                catch (PersistenceException) { loadRejectedBadHmac = true; }
+                assert(rejectedArbitraryPath && loadRejectedUnauthorized && loadRejectedBadHmac,
+                    "V19. Unauthorized recovery targets & tampered/forged-HMAC journals are strictly rejected", "");
+
+                // V20. Corrupt/unreadable recovery journal triggers explicit RecoveryRequired, checklist alert, & blocks tuning
+                var eng20 = new TrueTunerEngine(new MockProbe { Cap = BaseDesktop("V20", false) }, new MockMutator(), Path.Combine(testRoot, "s20.json"));
+                Directory.CreateDirectory(eng20.Journal.Dir);
+                File.WriteAllText(eng20.Journal.SessionPath("mf-20261203-120000-dead20"), "{corrupt-json-no-checksum");
+                string recAlert20 = eng20.ReconcileInterruptedSessions();
+                bool blockedTune20 = false;
+                try { eng20.Tune(false, false); }
+                catch (InvalidOperationException) { blockedTune20 = true; }
+                var rep20 = eng20.ScanAndPlan();
+                bool visibleInChecklist20 = rep20.Condition == SystemCondition.AttentionNeeded && rep20.ConditionHeadline == "Recovery required" &&
+                    rep20.Model.Stages.First(s => s.StageNumber == 8).Checks.Any(c => c.CheckId == "recovery.unresolved");
+                assert(!string.IsNullOrEmpty(recAlert20) && eng20.HasUnresolvedRecovery() && blockedTune20 && visibleInChecklist20 && rep20.AutoFixCount == 0,
+                    "V20. Corrupt journal surfaces RecoveryRequired in Stage 8 checklist and blocks subsequent tuning", "");
+
+                // V21. Non-elevated HKLM recovery requests one elevated recovery worker; tampered rollback manifest rejected
+                int launchCount21 = 0;
+                FixCompiler.WorkerLauncher = new FakeWorkerLauncher { Handle = new HangingWorkerHandle { ExitedFlag = true } };
+                FixCompiler.WorkerTimeoutMs = 200;
+                var m21 = new MockMutator { IsElevated = false };
+                var eng21 = new TrueTunerEngine(new MockProbe { Cap = BaseDesktop("V21", false) }, m21, Path.Combine(testRoot, "s21.json"));
+                // Stage an authorized Open HKLM journal from an interrupted privileged run (using a temp elevated mutator wrapper)
+                using (var h21 = eng21.Journal.BeginSession("mf-20261203-120000-b21b21", "S-1-5-21-1001"))
+                {
+                    var elevMut21 = new MockMutator { IsElevated = true };
+                    var jm21 = new JournalingMutator(elevMut21) { Active = h21, CurrentRuleId = "cpu.timer_and_throttling" };
+                    jm21.WriteRegistry(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "GlobalTimerResolutionRequests", 1, RegistryValueKind.DWord, false);
+                    h21.SetState("Open");
+                }
+                bool needsElev21 = eng21.RequiresElevationForRollback();
+                var rbMf21 = FixCompiler.CompileRollback("mf-20261203-120000-b21b21", true);
+                string errRb21;
+                bool rbValid = FixCompiler.VerifyIntegrity(rbMf21, null, out errRb21);
+                rbMf21.Operations.Add(new CompiledFixItem { RuleId = "os.game_mode" });
+                FixCompiler.Sign(rbMf21);
+                string errTamperedRb;
+                bool rbTamperRejected = !FixCompiler.VerifyIntegrity(rbMf21, null, out errTamperedRb);
+                var rbWorkerRes = FixCompiler.ExecuteRollback(eng21);
+                launchCount21 = rbWorkerRes.UsedElevation ? 1 : 0;
+                assert(needsElev21 && rbValid && rbTamperRejected && launchCount21 == 1,
+                    "V21. Non-elevated HKLM recovery dispatches elevated rollback worker; forward ops on rollback manifest rejected", "");
+
+                // V22. Cross-account StandardUserSeparateAdmin handling
+                HostIdentity.ElevationSupportProvider = () => ElevationSupportKind.StandardUserSeparateAdmin;
+                var cap22 = BaseDesktop("V22", false);
+                cap22.Os.GlobalTimerRes = false; cap22.Os.PowerThrottlingOff = false;
+                var m22 = new MockMutator { IsElevated = false };
+                var eng22 = new TrueTunerEngine(new MockProbe { Cap = cap22 }, m22, Path.Combine(testRoot, "s22.json"));
+                eng22.State.WorkloadBaselines.Add(new WorkloadCaptureSession { ProcessName = "g.exe", IsValidForComparison = true, AvgFrameTimeMs = 10, FrameTimeStdDevMs = 4.0, StallCount33Ms = 10 });
+                var rep22 = eng22.ScanAndPlan();
+                // Standard user CAN apply HKCU fixes unprivileged, while HKLM/cross-account refuses cleanly
+                var mfHkcu22 = FixCompiler.Compile(rep22, new[] { "os.game_mode" }, false);
+                var resHkcu22 = FixCompiler.Execute(eng22, mfHkcu22);
+                var mfHklm22 = FixCompiler.Compile(rep22, new[] { "cpu.timer_and_throttling" }, false);
+                var resHklm22 = FixCompiler.Execute(eng22, mfHklm22);
+                HostIdentity.UserSidProvider = () => "S-1-5-21-500"; // simulate worker running as separate Admin
+                string crossErr22;
+                bool workerRejectedCrossSid = !FixCompiler.VerifyIntegrity(mfHkcu22, cap22.MachineFingerprint, out crossErr22) && crossErr22.Contains("cross-account");
+                HostIdentity.UserSidProvider = () => "S-1-5-21-1001";
+                HostIdentity.ElevationSupportProvider = () => ElevationSupportKind.SplitTokenSameUser;
+                assert(resHkcu22.Completed && resHklm22.CrossAccountUnsupported && workerRejectedCrossSid,
+                    "V22. Standard-user separate-admin refuses cross-account HKLM/HKCU mixing while HKCU works unprivileged", "");
+
+                // V23. Actual vs inferred timer-related limitations (competing causes block timer rule)
+                var ruleTimer = new Win11TimerAndThrottlingRule();
+                var cap23Ram = BaseDesktop("V23", true); cap23Ram.Os.GlobalTimerRes = false; cap23Ram.AvailableRamGB = 2.0; // low RAM!
+                var eng23Ram = new TrueTunerEngine(new MockProbe { Cap = cap23Ram }, new ReadOnlySimulationMutator(), Path.Combine(testRoot, "s23a.json"));
+                eng23Ram.State.WorkloadBaselines.Add(new WorkloadCaptureSession { ProcessName = "g.exe", IsValidForComparison = true, AvgFrameTimeMs = 10, FrameTimeStdDevMs = 4.0, StallCount33Ms = 10 });
+                var evRam = eng23Ram.ScanAndPlan().Evaluations.First(e => e.Meta.Id == "cpu.timer_and_throttling");
+
+                var cap23Gpu = BaseDesktop("V23B", true); cap23Gpu.Os.GlobalTimerRes = false;
+                var eng23Gpu = new TrueTunerEngine(new MockProbe { Cap = cap23Gpu }, new ReadOnlySimulationMutator(), Path.Combine(testRoot, "s23b.json"));
+                eng23Gpu.State.WorkloadBaselines.Add(new WorkloadCaptureSession { ProcessName = "g.exe", IsValidForComparison = true, AvgFrameTimeMs = 10, FrameTimeStdDevMs = 4.0, StallCount33Ms = 10, GpuBoundPct = 96 });
+                var evGpuSat = eng23Gpu.ScanAndPlan().Evaluations.First(e => e.Meta.Id == "cpu.timer_and_throttling");
+                assert(evRam.CheckOutcome == CheckOutcome.MeasurementNeeded && evRam.AlreadyOptimal &&
+                       evGpuSat.CheckOutcome == CheckOutcome.MeasurementNeeded && evGpuSat.AlreadyOptimal,
+                    "V23. Experimental timer rule withholds changes when variance overlaps RAM pressure or GPU saturation", "");
+
+                // V24. Expanded hardware-adaptive tuning (FSO restore, MPO restore, SSD TRIM, Win11 Windowed Opt + VRR)
+                var cap24 = BaseDesktop("V24", true);
+                cap24.Os.FseGloballyDisabled = true;
+                cap24.Os.MpoDisabled = true;
+                cap24.Os.TrimDisabled = true;
+                cap24.Os.Win11WindowedGamesEnabled = false;
+                cap24.DirectXFlipPreferences["DirectXUserGlobalSettings"] = "AutoHDR=1;";
+                var m24 = new MockMutator();
+                m24.WriteRegistry(RegistryHive.CurrentUser, @"System\GameConfigStore", "GameDVR_FSEBehaviorMode", 2, RegistryValueKind.DWord, false);
+                m24.WriteRegistry(RegistryHive.LocalMachine, @"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", 5, RegistryValueKind.DWord, false);
+                m24.WriteRegistry(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisableDeleteNotify", 1, RegistryValueKind.DWord, false);
+                m24.WriteRegistry(RegistryHive.CurrentUser, @"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings", "AutoHDR=1;", RegistryValueKind.String, false);
+                var eng24 = new TrueTunerEngine(new MockProbe { Cap = cap24 }, m24, Path.Combine(testRoot, "s24.json"));
+                var rep24 = eng24.ScanAndPlan();
+                var mf24 = FixCompiler.Compile(rep24, new[] { "gfx.fullscreen_optimizations", "gfx.mpo_default", "storage.trim_enabler", "gfx.windowed_game_optimizations" }, false);
+                eng24.ExecuteManifest(mf24);
+                object fseRead; RegistryValueKind fseK;
+                bool fseRemoved = !m24.TryReadRegistry(RegistryHive.CurrentUser, @"System\GameConfigStore", "GameDVR_FSEBehaviorMode", out fseRead, out fseK);
+                bool mpoRemoved = !m24.TryReadRegistry(RegistryHive.LocalMachine, @"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", out fseRead, out fseK);
+                bool trimZero = (int)m24.Reg[RegistryHive.LocalMachine + @"\SYSTEM\CurrentControlSet\Control\FileSystem\NtfsDisableDeleteNotify"] == 0;
+                string win11Pref = m24.Reg[RegistryHive.CurrentUser + @"\Software\Microsoft\DirectX\UserGpuPreferences\DirectXUserGlobalSettings"].ToString();
+                eng24.RollbackSession();
+                bool fseRestoredOnUndo = m24.TryReadRegistry(RegistryHive.CurrentUser, @"System\GameConfigStore", "GameDVR_FSEBehaviorMode", out fseRead, out fseK) && (int)fseRead == 2;
+                assert(mf24.Operations.Count == 4 && fseRemoved && mpoRemoved && trimZero && win11Pref.Contains("AutoHDR=1") && win11Pref.Contains("SwapEffectUpgradeEnable=1") && win11Pref.Contains("VRROptimizeEnable=1") && fseRestoredOnUndo,
+                    "V24. Expanded tuning rules (FSO, MPO, TRIM, Win11 Windowed Opt+VRR) apply & roll back cleanly", "");
+
+                // V25. Real non-mock Windows integration test (Live Probe, DPAPI+File.Replace, ACL audit, Ephemeral HKCU Win32 Registry)
+                FixCompiler.DataDir = origDataDir;
+                FixCompiler.KeyProvider = origKeyProv;
+                HostIdentity.HostIdProvider = origHost;
+                HostIdentity.UserSidProvider = origSid;
+                HostIdentity.ElevationSupportProvider = origElev;
+
+                var liveProbe25 = new WindowsSystemProbe();
+                var liveCap25 = liveProbe25.Discover();
+                bool liveProbeOk = !string.IsNullOrEmpty(liveCap25.Cpu.Name) && liveCap25.Os.BuildNumber > 0 && !string.IsNullOrEmpty(HostIdentity.HostId) && !string.IsNullOrEmpty(HostIdentity.UserSid);
+
+                // Test real ACL safety detector with weak BUILTIN\Users Modify rule in %TEMP%
+                string aclTestDir = Path.Combine(testRoot, "weak_acl");
+                Directory.CreateDirectory(aclTestDir);
+                string safeErr;
+                bool cleanDirSafe = RecoverySecurity.ValidateDirectorySafe(aclTestDir, out safeErr);
+                var ds = Directory.GetAccessControl(aclTestDir);
+                ds.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier("S-1-5-32-545"), FileSystemRights.Modify, AccessControlType.Allow));
+                Directory.SetAccessControl(aclTestDir, ds);
+                string weakErr;
+                bool weakDirRejected = !RecoverySecurity.ValidateDirectorySafe(aclTestDir, out weakErr);
+
+                // Real DPAPI + DurableFile fallback + real HKCU WindowsSystemMutator round-trip on ephemeral subkey
+                string dpapiDir = Path.Combine(testRoot, "dpapi_real");
+                FixCompiler.DataDir = dpapiDir;
+                byte[] kReal1 = FixCompiler.KeyProvider();
+                byte[] kReal2 = FixCompiler.KeyProvider();
+                bool dpapiOk = kReal1.Length == 32 && kReal1.SequenceEqual(kReal2);
+
+                string realSubKey = @"Software\EVE_Veritas_IntTest_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                var realMut = new WindowsSystemMutator();
+                bool regRealOk = false;
+                try
+                {
+                    realMut.WriteRegistry(RegistryHive.CurrentUser, realSubKey, "IntDword", 77, RegistryValueKind.DWord, false);
+                    realMut.WriteRegistry(RegistryHive.CurrentUser, realSubKey, "RawExp", "%TEMP%\\eve_raw", RegistryValueKind.ExpandString, false);
+                    object rv25; RegistryValueKind rk25;
+                    bool found25 = realMut.TryReadRegistry(RegistryHive.CurrentUser, realSubKey, "IntDword", out rv25, out rk25) && rk25 == RegistryValueKind.DWord && (int)rv25 == 77;
+                    object rvExp; RegistryValueKind rkExp;
+                    bool expUnexpanded = realMut.TryReadRegistry(RegistryHive.CurrentUser, realSubKey, "RawExp", out rvExp, out rkExp) && rkExp == RegistryValueKind.ExpandString && Equals(rvExp, "%TEMP%\\eve_raw");
+                    realMut.DeleteRegistry(RegistryHive.CurrentUser, realSubKey, "IntDword", false);
+                    object rv25After; RegistryValueKind rk25After;
+                    bool deleted25 = !realMut.TryReadRegistry(RegistryHive.CurrentUser, realSubKey, "IntDword", out rv25After, out rk25After);
+                    regRealOk = found25 && expUnexpanded && deleted25;
+                }
+                finally
+                {
+                    try { Registry.CurrentUser.DeleteSubKeyTree(realSubKey, false); } catch { }
+                }
+                assert(liveProbeOk && cleanDirSafe && weakDirRejected && dpapiOk && regRealOk,
+                    "V25. Real Windows integration (Live Probe, DPAPI CurrentUser key, NTFS ACL audit, HKCU registry round-trip)",
+                    string.Format("live={0} clean={1} weak={2} dpapi={3} reg={4}", liveProbeOk, cleanDirSafe, weakDirRejected, dpapiOk, regRealOk));
             }
             finally
             {
@@ -395,6 +595,7 @@ namespace Eve.Tests
                 FixCompiler.UtcNow = origNow;
                 HostIdentity.HostIdProvider = origHost;
                 HostIdentity.UserSidProvider = origSid;
+                HostIdentity.ElevationSupportProvider = origElev;
                 TrueTunerEngine.BootTimeProvider = origBoot;
                 FixCompiler.WorkerLauncher = origLauncher;
                 FixCompiler.WorkerTimeoutMs = 180000;

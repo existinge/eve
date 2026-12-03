@@ -43,6 +43,8 @@ namespace Eve.Core
     public class ExecutionManifest
     {
         public int SchemaVersion = 2;
+        public string Purpose = "Apply";      // Apply | Rollback
+        public string TargetSessionId = "";   // Required when Purpose == "Rollback"
         public string ManifestId = "";
         public long CreatedUnixMs;
         public long ExpiresUnixMs;
@@ -65,8 +67,10 @@ namespace Eve.Core
         public bool UacCanceled;
         public bool UsedElevation;
         public bool WorkerStillRunning;
+        public bool CrossAccountUnsupported;
         public string ErrorMessage = "";
         public string RollbackState = "";
+        public RollbackReport Rollback;
         public TuningSessionRecord Session;
         public SessionVerificationReport Verification;
         public VerificationOutcome PostVerification = VerificationOutcome.NotRun;
@@ -117,40 +121,14 @@ namespace Eve.Core
         }
     }
 
-    public static class HostIdentity
-    {
-        public static Func<string> HostIdProvider = DefaultHostId;
-        public static Func<string> UserSidProvider = DefaultUserSid;
-        public static string HostId { get { return HostIdProvider(); } }
-        public static string UserSid { get { return UserSidProvider(); } }
-
-        static string DefaultHostId()
-        {
-            string guid = "";
-            try
-            {
-                using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-                using (var k = b.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography"))
-                    if (k != null) guid = (k.GetValue("MachineGuid") as string) ?? "";
-            }
-            catch { }
-            return DurableFile.Sha256Hex("eve-host|" + guid).Substring(0, 32);
-        }
-
-        static string DefaultUserSid()
-        {
-            try { using (var id = WindowsIdentity.GetCurrent()) return id.User != null ? id.User.Value : ""; }
-            catch { return ""; }
-        }
-    }
-
-    // Unified Fix Compiler. Compiles ONLY validated, authorized rule identifiers into a signed, single-use,
-    // dependency-ordered execution manifest. It never builds or executes arbitrary commands.
+    // Unified Fix Compiler. Compiles ONLY validated, authorized rule identifiers (or authorized rollback targets)
+    // into a signed, single-use, dependency-ordered execution manifest.
     public static class FixCompiler
     {
         static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
         static readonly Regex ManifestIdRegex = new Regex("^mf-\\d{8}-\\d{6}-[0-9a-f]{6}$", RegexOptions.Compiled);
         static readonly Regex ManifestFileRegex = new Regex("^(mf-\\d{8}-\\d{6}-[0-9a-f]{6})\\.json$", RegexOptions.Compiled);
+        static readonly Regex SessionIdRegex = new Regex("^[A-Za-z0-9\\-]{1,80}$", RegexOptions.Compiled);
         static readonly Regex NonceRegex = new Regex("^[0-9a-f]{32}$", RegexOptions.Compiled);
         static readonly Regex SubItemRegex = new Regex("^[A-Za-z0-9 ._\\-()+&']{1,128}$", RegexOptions.Compiled);
 
@@ -158,51 +136,31 @@ namespace Eve.Core
         public const int MaxOperations = 32;
         public const int MaxSubItems = 64;
 
-        public static string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EVE");
-        public static Func<byte[]> KeyProvider = DefaultKey;
+        public static string DataDir
+        {
+            get { return RecoverySecurity.DataDir; }
+            set { RecoverySecurity.DataDir = value; }
+        }
+        public static Func<byte[]> KeyProvider
+        {
+            get { return RecoverySecurity.KeyProvider; }
+            set { RecoverySecurity.KeyProvider = value; }
+        }
         public static Func<DateTime> UtcNow = delegate { return DateTime.UtcNow; };
         public static IWorkerLauncher WorkerLauncher = new RunAsWorkerLauncher();
         public static int WorkerTimeoutMs = 180000;
 
         static IWorkerHandle _activeWorker;
 
-        // ---------- time / keys ----------
+        // ---------- time / canonical / signing ----------
         static long ToUnixMs(DateTime utc) { return (long)(utc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds; }
         public static long NowMs() { return ToUnixMs(UtcNow()); }
 
-        static byte[] DefaultKey()
-        {
-            string path = Path.Combine(DataDir, "manifest.key");
-            try
-            {
-                Directory.CreateDirectory(DataDir);
-                if (File.Exists(path))
-                    return ProtectedData.Unprotect(File.ReadAllBytes(path), Encoding.UTF8.GetBytes("eve-manifest-v2"), DataProtectionScope.CurrentUser);
-                var key = new byte[32];
-                using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(key);
-                byte[] blob = ProtectedData.Protect(key, Encoding.UTF8.GetBytes("eve-manifest-v2"), DataProtectionScope.CurrentUser);
-                try
-                {
-                    using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                        fs.Write(blob, 0, blob.Length);
-                    return key;
-                }
-                catch (IOException)
-                {
-                    return ProtectedData.Unprotect(File.ReadAllBytes(path), Encoding.UTF8.GetBytes("eve-manifest-v2"), DataProtectionScope.CurrentUser);
-                }
-            }
-            catch (Exception ex)
-            {
-                throw new PersistenceException("Cannot access the manifest signing key: " + ex.Message, ex);
-            }
-        }
-
-        // ---------- canonical content / signing ----------
         static string Canonical(ExecutionManifest m)
         {
             var sb = new StringBuilder();
-            sb.Append("v").Append(m.SchemaVersion).Append('|').Append(m.ManifestId).Append('|').Append(m.CreatedUnixMs).Append('|').Append(m.ExpiresUnixMs)
+            sb.Append("v").Append(m.SchemaVersion).Append('|').Append(m.Purpose).Append('|').Append(m.TargetSessionId)
+              .Append('|').Append(m.ManifestId).Append('|').Append(m.CreatedUnixMs).Append('|').Append(m.ExpiresUnixMs)
               .Append('|').Append(m.Nonce).Append('|').Append(m.ConfigSignature).Append('|').Append(m.HostId).Append('|').Append(m.TargetUserSid)
               .Append('|').Append(m.RequiresElevation ? 1 : 0).Append('|').Append(m.DryRun ? 1 : 0);
             foreach (var op in m.Operations)
@@ -219,9 +177,7 @@ namespace Eve.Core
 
         static string ComputeSignature(ExecutionManifest m, string integrityHash)
         {
-            byte[] key = KeyProvider();
-            using (var h = new HMACSHA256(key))
-                return BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(Canonical(m) + "|" + integrityHash))).Replace("-", "").ToLowerInvariant();
+            return RecoverySecurity.HmacSha256Hex(Canonical(m) + "|" + integrityHash);
         }
 
         public static void Sign(ExecutionManifest m)
@@ -230,13 +186,7 @@ namespace Eve.Core
             m.Signature = ComputeSignature(m, m.IntegrityHash);
         }
 
-        static bool ConstantTimeEquals(string a, string b)
-        {
-            if (a == null || b == null || a.Length != b.Length) return false;
-            int diff = 0;
-            for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
-            return diff == 0;
-        }
+        static bool ConstantTimeEquals(string a, string b) { return RecoverySecurity.ConstantTimeEquals(a, b); }
 
         // ---------- compilation ----------
         public static ExecutionManifest Compile(EngineReport report, IEnumerable<string> requestedRuleIds, bool dryRun = false, Dictionary<string, List<string>> subSelections = null)
@@ -387,6 +337,30 @@ namespace Eve.Core
             m.Rejected.Add(new RejectedFixItem { RuleId = id, Reason = reason });
         }
 
+        public static ExecutionManifest CompileRollback(string targetSessionId, bool requiresElevation = true)
+        {
+            if (string.IsNullOrEmpty(targetSessionId) || !SessionIdRegex.IsMatch(targetSessionId))
+                throw new ManifestRejectedException("Invalid target session id for recovery.");
+
+            DateTime now = UtcNow();
+            var manifest = new ExecutionManifest
+            {
+                Purpose = "Rollback",
+                TargetSessionId = targetSessionId,
+                ManifestId = "mf-" + now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6),
+                CreatedUnixMs = ToUnixMs(now),
+                ExpiresUnixMs = ToUnixMs(now.AddMinutes(ManifestTtlMinutes)),
+                Nonce = Guid.NewGuid().ToString("N"),
+                ConfigSignature = "rollback",
+                HostId = HostIdentity.HostId,
+                TargetUserSid = HostIdentity.UserSid,
+                RequiresElevation = requiresElevation,
+                DryRun = false
+            };
+            Sign(manifest);
+            return manifest;
+        }
+
         // ---------- validation & one-time authorization ----------
         // Pure validation. An integrity hash alone is never authorization: schema, signature, expiry, host/user
         // binding, staleness and per-operation authorization are all checked independently.
@@ -396,6 +370,7 @@ namespace Eve.Core
             if (m == null) { error = "Schema: manifest is null."; return false; }
 
             if (m.SchemaVersion != 2) { error = "Schema: unsupported manifest version."; return false; }
+            if (m.Purpose != "Apply" && m.Purpose != "Rollback") { error = "Schema: invalid manifest purpose."; return false; }
             if (string.IsNullOrEmpty(m.ManifestId) || !ManifestIdRegex.IsMatch(m.ManifestId)) { error = "Schema: invalid manifest id."; return false; }
             if (string.IsNullOrEmpty(m.Nonce) || !NonceRegex.IsMatch(m.Nonce)) { error = "Schema: invalid nonce."; return false; }
             if (m.CreatedUnixMs <= 0 || m.ExpiresUnixMs <= m.CreatedUnixMs || (m.ExpiresUnixMs - m.CreatedUnixMs) > 15L * 60 * 1000)
@@ -416,7 +391,17 @@ namespace Eve.Core
             if (!string.Equals(m.HostId, HostIdentity.HostId, StringComparison.Ordinal)) { error = "Binding: manifest was created for a different Windows installation."; return false; }
             string sid = HostIdentity.UserSid;
             if (string.IsNullOrEmpty(sid) || !string.Equals(m.TargetUserSid, sid, StringComparison.Ordinal))
-            { error = "Binding: manifest targets a different Windows user account."; return false; }
+            { error = "Binding: cross-account elevation is unsupported (" + sid + " != " + m.TargetUserSid + "). EVE refuses to modify another user's HKCU or bypass user DPAPI binding."; return false; }
+
+            if (m.Purpose == "Rollback")
+            {
+                if (m.DryRun) { error = "Schema: rollback manifest cannot be dry-run."; return false; }
+                if (string.IsNullOrEmpty(m.TargetSessionId) || !SessionIdRegex.IsMatch(m.TargetSessionId))
+                { error = "Schema: invalid target session id for rollback."; return false; }
+                if (m.Operations.Count != 0)
+                { error = "Unauthorized: rollback manifest cannot carry forward operations."; return false; }
+                return true;
+            }
 
             if (!string.IsNullOrEmpty(currentConfigSignature) && !string.Equals(m.ConfigSignature, currentConfigSignature, StringComparison.OrdinalIgnoreCase))
             { error = "Stale: hardware configuration changed since this plan was compiled."; return false; }
@@ -453,7 +438,7 @@ namespace Eve.Core
             try
             {
                 string dir = Path.Combine(DataDir, "consumed");
-                Directory.CreateDirectory(dir);
+                RecoverySecurity.EnsureProtectedDirectory(dir);
                 try
                 {
                     foreach (var f in Directory.GetFiles(dir, "*.used"))
@@ -468,6 +453,11 @@ namespace Eve.Core
                     fs.Flush(true);
                 }
                 return true;
+            }
+            catch (PersistenceException pex)
+            {
+                error = "Replay: unsafe nonce tracking location: " + pex.Message;
+                return false;
             }
             catch (IOException)
             {
@@ -486,16 +476,12 @@ namespace Eve.Core
         public static string ResultPathFor(string manifestId) { return Path.Combine(ManifestDir, manifestId + ".result.json"); }
         static string ActiveMarkerPath { get { return Path.Combine(DataDir, "active-worker.json"); } }
 
-        static bool IsReparsePoint(string path)
-        {
-            try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
-            catch { return true; }
-        }
+        static bool IsReparsePoint(string path) { return RecoverySecurity.IsReparsePoint(path); }
 
         public static string SaveManifest(ExecutionManifest m)
         {
             if (!ManifestIdRegex.IsMatch(m.ManifestId)) throw new ManifestRejectedException("Schema: invalid manifest id.");
-            Directory.CreateDirectory(ManifestDir);
+            RecoverySecurity.EnsureProtectedDirectory(ManifestDir);
             string path = Path.Combine(ManifestDir, m.ManifestId + ".json");
             using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
@@ -507,7 +493,7 @@ namespace Eve.Core
         }
 
         // The elevated worker accepts ONLY a manifest located in EVE's own manifest directory, named by a strictly
-        // validated id, not behind a reparse point, and size-capped. It never writes to a caller-chosen path.
+        // validated id, not behind a reparse point, ACL-safe, and size-capped. It never writes to a caller-chosen path.
         public static ExecutionManifest LoadManifestForWorker(string path, out string error)
         {
             error = "";
@@ -516,11 +502,20 @@ namespace Eve.Core
                 string full = Path.GetFullPath(path);
                 string expectedDir = Path.GetFullPath(ManifestDir).TrimEnd('\\');
                 string actualDir = Path.GetDirectoryName(full) ?? "";
-                if (!string.Equals(actualDir.TrimEnd('\\'), expectedDir, StringComparison.OrdinalIgnoreCase)) { error = "Manifest path is outside EVE's manifest directory."; return null; }
+                if (!string.Equals(actualDir.TrimEnd('\\'), expectedDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (HostIdentity.UserSid != "" && actualDir.IndexOf("\\AppData\\Local\\EVE\\manifests", StringComparison.OrdinalIgnoreCase) >= 0)
+                        error = "Binding: cross-account elevation is unsupported. Standard user accounts requiring separate admin credentials cannot execute manifests across user profiles.";
+                    else
+                        error = "Manifest path is outside EVE's manifest directory.";
+                    return null;
+                }
                 var nameMatch = ManifestFileRegex.Match(Path.GetFileName(full));
                 if (!nameMatch.Success) { error = "Manifest file name is not a valid manifest id."; return null; }
                 if (!File.Exists(full)) { error = "Manifest file not found."; return null; }
-                if (IsReparsePoint(full) || IsReparsePoint(expectedDir)) { error = "Manifest location is a reparse point; refusing."; return null; }
+                string dirErr;
+                if (!RecoverySecurity.ValidateDirectorySafe(expectedDir, out dirErr)) { error = dirErr; return null; }
+                if (IsReparsePoint(full)) { error = "Manifest location is a reparse point; refusing."; return null; }
                 if (new FileInfo(full).Length > 256 * 1024) { error = "Manifest file is too large."; return null; }
                 var m = Json.Deserialize<ExecutionManifest>(File.ReadAllText(full, Encoding.UTF8));
                 if (m == null || !string.Equals(m.ManifestId, nameMatch.Groups[1].Value, StringComparison.Ordinal)) { error = "Manifest id does not match its file name."; return null; }
@@ -532,9 +527,9 @@ namespace Eve.Core
         public static void WriteWorkerResult(string manifestId, ElevatedExecutionResult result)
         {
             if (!ManifestIdRegex.IsMatch(manifestId ?? "")) return;
-            Directory.CreateDirectory(ManifestDir);
-            if (IsReparsePoint(ManifestDir)) return;
+            RecoverySecurity.EnsureProtectedDirectory(ManifestDir);
             string path = ResultPathFor(manifestId);
+            if (File.Exists(path) && IsReparsePoint(path)) return;
             using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 byte[] b = new UTF8Encoding(false).GetBytes(Json.Serialize(result));
@@ -572,10 +567,19 @@ namespace Eve.Core
             return null;
         }
 
+        const string CrossAccountMsg =
+            "Standard Windows user account detected: administrator actions require separate credentials and cannot share your account's HKCU or DPAPI signing boundary. Apply HKCU changes unprivileged, or run EVE under an administrator account for system-wide HKLM changes or recovery.";
+
         public static ElevatedExecutionResult Execute(TrueTunerEngine engine, ExecutionManifest manifest, Action<string> onProgress = null)
         {
             var outRes = new ElevatedExecutionResult { ManifestId = manifest.ManifestId };
-            if (manifest.Operations.Count == 0) { outRes.Completed = true; return outRes; }
+            if (manifest.Operations.Count == 0 && manifest.Purpose == "Apply") { outRes.Completed = true; return outRes; }
+
+            if (!manifest.DryRun && manifest.Purpose == "Apply" && engine.HasUnresolvedRecovery())
+            {
+                outRes.ErrorMessage = "Unresolved prior recovery requires attention before applying new tuning changes.";
+                return outRes;
+            }
 
             string busy = CheckWorkerBusy();
             if (busy != null) { outRes.WorkerStillRunning = true; outRes.ErrorMessage = busy; return outRes; }
@@ -583,7 +587,53 @@ namespace Eve.Core
             if (!manifest.RequiresElevation || manifest.DryRun || engine.IsMutatorElevated)
                 return ExecuteInProcess(engine, manifest, outRes, onProgress);
 
+            if (HostIdentity.ElevationSupport == ElevationSupportKind.StandardUserSeparateAdmin)
+            {
+                outRes.CrossAccountUnsupported = true;
+                outRes.ErrorMessage = CrossAccountMsg;
+                return outRes;
+            }
+
             return ExecuteElevated(engine, manifest, outRes, onProgress);
+        }
+
+        public static ElevatedExecutionResult ExecuteRollback(TrueTunerEngine engine, string sessionId = null, Action<string> onProgress = null)
+        {
+            var outRes = new ElevatedExecutionResult();
+            string busy = CheckWorkerBusy();
+            if (busy != null) { outRes.WorkerStillRunning = true; outRes.ErrorMessage = busy; return outRes; }
+
+            string targetId = engine.ResolveRollbackTargetId(sessionId);
+            if (string.IsNullOrEmpty(targetId))
+            {
+                outRes.ErrorMessage = "No active or recoverable session found to roll back.";
+                return outRes;
+            }
+
+            bool needsAdmin = engine.RequiresElevationForRollback(targetId);
+            if (!needsAdmin || engine.IsMutatorElevated)
+            {
+                if (onProgress != null) onProgress("Restoring original settings...");
+                bool ok = engine.RollbackSession(targetId);
+                var rb = engine.LastRollbackReport;
+                outRes.Rollback = rb;
+                outRes.RollbackState = rb != null ? rb.State : "";
+                outRes.Completed = ok;
+                if (!ok && rb != null && rb.Messages.Count > 0) outRes.ErrorMessage = string.Join("; ", rb.Messages.Take(3));
+                else if (!ok) outRes.ErrorMessage = "Rollback could not complete cleanly.";
+                return outRes;
+            }
+
+            if (HostIdentity.ElevationSupport == ElevationSupportKind.StandardUserSeparateAdmin)
+            {
+                outRes.CrossAccountUnsupported = true;
+                outRes.ErrorMessage = CrossAccountMsg;
+                return outRes;
+            }
+
+            var mf = CompileRollback(targetId, true);
+            outRes.ManifestId = mf.ManifestId;
+            return ExecuteElevated(engine, mf, outRes, onProgress);
         }
 
         static ElevatedExecutionResult ExecuteInProcess(TrueTunerEngine engine, ExecutionManifest manifest, ElevatedExecutionResult outRes, Action<string> onProgress)
@@ -639,7 +689,7 @@ namespace Eve.Core
             _activeWorker = handle;
             try { File.WriteAllText(ActiveMarkerPath, Json.Serialize(new Dictionary<string, object> { { "ManifestId", manifest.ManifestId }, { "Pid", handle.Pid } })); } catch { }
 
-            if (onProgress != null) onProgress("Applying selected fixes...");
+            if (onProgress != null) onProgress(manifest.Purpose == "Rollback" ? "Restoring administrator-level settings..." : "Applying selected fixes...");
             bool exited = handle.WaitForExit(WorkerTimeoutMs);
             if (!exited)
             {
@@ -647,7 +697,7 @@ namespace Eve.Core
                 // marker, and refuse overlapping sessions until it is confirmed gone and reconciled.
                 outRes.WorkerStillRunning = true;
                 outRes.UsedElevation = true;
-                outRes.ErrorMessage = "The elevated tuning session is still running. EVE will not start another session until it finishes.";
+                outRes.ErrorMessage = "The elevated worker session is still running. EVE will not start another session until it finishes.";
                 return outRes;
             }
 

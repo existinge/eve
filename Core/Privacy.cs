@@ -170,7 +170,9 @@ namespace Eve.Core
                 GameDvrEnabled = src.Os.GameDvrEnabled, HagsEnabled = src.Os.HagsEnabled, MpoDisabled = src.Os.MpoDisabled,
                 PowerThrottlingOff = src.Os.PowerThrottlingOff, GlobalTimerRes = src.Os.GlobalTimerRes,
                 SysMainDisabled = src.Os.SysMainDisabled, DiagTrackDisabled = src.Os.DiagTrackDisabled,
-                MemoryCompressionEnabled = src.Os.MemoryCompressionEnabled, IsElevated = src.Os.IsElevated
+                MemoryCompressionEnabled = src.Os.MemoryCompressionEnabled, FseGloballyDisabled = src.Os.FseGloballyDisabled,
+                TrimDisabled = src.Os.TrimDisabled, Win11WindowedGamesEnabled = src.Os.Win11WindowedGamesEnabled,
+                IsElevated = src.Os.IsElevated
             };
 
             o.RunningProcesses = src.RunningProcesses.Where(p => KnownProcesses.Contains(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -211,7 +213,11 @@ namespace Eve.Core
             };
             foreach (var g in src.DiscoveredGameExes) o.DiscoveredGameExes.Add(pseudo(g));
             foreach (var kv in src.DirectXFlipPreferences)
-                o.DirectXFlipPreferences[pseudo(kv.Key)] = SanitizePrefString(kv.Value);
+            {
+                string outKey = string.Equals(kv.Key, "DirectXUserGlobalSettings", StringComparison.OrdinalIgnoreCase)
+                    ? "DirectXUserGlobalSettings" : pseudo(kv.Key);
+                o.DirectXFlipPreferences[outKey] = SanitizePrefString(kv.Value);
+            }
 
             foreach (var s in src.Sensors)
             {

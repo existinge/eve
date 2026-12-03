@@ -3,7 +3,10 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
@@ -22,6 +25,300 @@ namespace Eve.Core
         public SessionBusyException(string message) : base(message) { }
     }
 
+    public enum ElevationSupportKind
+    {
+        AlreadyElevated,
+        SplitTokenSameUser,
+        StandardUserSeparateAdmin
+    }
+
+    public static class HostIdentity
+    {
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, out int TokenInformation, int TokenInformationLength, out int ReturnLength);
+
+        public static Func<string> HostIdProvider = DefaultHostId;
+        public static Func<string> UserSidProvider = DefaultUserSid;
+        public static Func<ElevationSupportKind> ElevationSupportProvider = DefaultElevationSupport;
+
+        public static string HostId { get { return HostIdProvider(); } }
+        public static string UserSid { get { return UserSidProvider(); } }
+        public static ElevationSupportKind ElevationSupport { get { return ElevationSupportProvider(); } }
+
+        static string DefaultHostId()
+        {
+            string guid = "";
+            try
+            {
+                using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (var k = b.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography"))
+                    if (k != null) guid = (k.GetValue("MachineGuid") as string) ?? "";
+            }
+            catch { }
+            return DurableFile.Sha256Hex("eve-host|" + guid).Substring(0, 32);
+        }
+
+        static string DefaultUserSid()
+        {
+            try { using (var id = WindowsIdentity.GetCurrent()) return id.User != null ? id.User.Value : ""; }
+            catch { return ""; }
+        }
+
+        static ElevationSupportKind DefaultElevationSupport()
+        {
+            try
+            {
+                using (var id = WindowsIdentity.GetCurrent())
+                {
+                    if (new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator))
+                        return ElevationSupportKind.AlreadyElevated;
+                    int elevType;
+                    int retLen;
+                    // TokenElevationType (18): 1=Default, 2=Full, 3=Limited (split-token admin)
+                    if (GetTokenInformation(id.Token, 18, out elevType, sizeof(int), out retLen))
+                    {
+                        if (elevType == 2) return ElevationSupportKind.AlreadyElevated;
+                        if (elevType == 3) return ElevationSupportKind.SplitTokenSameUser;
+                    }
+                    return ElevationSupportKind.StandardUserSeparateAdmin;
+                }
+            }
+            catch { return ElevationSupportKind.StandardUserSeparateAdmin; }
+        }
+    }
+
+    // Shared DPAPI-backed HMAC key store & directory/reparse security checks for both FixCompiler and RecoveryJournal.
+    public static class RecoverySecurity
+    {
+        public static string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EVE");
+        public static Func<byte[]> KeyProvider = DefaultKey;
+        public static bool EnforceDirectoryAclAudit = true;
+
+        static readonly string[] BroadUnsafeSids = new[]
+        {
+            "S-1-1-0",      // Everyone
+            "S-1-5-32-545", // BUILTIN\Users
+            "S-1-5-11",     // Authenticated Users
+            "S-1-5-7"       // Anonymous Logon
+        };
+
+        const FileSystemRights WriteRights =
+            FileSystemRights.WriteData |
+            FileSystemRights.AppendData |
+            FileSystemRights.WriteExtendedAttributes |
+            FileSystemRights.WriteAttributes |
+            FileSystemRights.DeleteSubdirectoriesAndFiles |
+            FileSystemRights.Delete |
+            FileSystemRights.ChangePermissions |
+            FileSystemRights.TakeOwnership;
+
+        static byte[] DefaultKey()
+        {
+            string err;
+            Directory.CreateDirectory(DataDir);
+            if (!ValidateDirectorySafe(DataDir, out err))
+                throw new PersistenceException("Unsafe EVE data directory: " + err);
+
+            string path = Path.Combine(DataDir, "manifest.key");
+            try
+            {
+                if (File.Exists(path))
+                {
+                    if (IsReparsePoint(path)) throw new PersistenceException("Signing key file is a reparse point.");
+                    return ProtectedData.Unprotect(File.ReadAllBytes(path), Encoding.UTF8.GetBytes("eve-manifest-v2"), DataProtectionScope.CurrentUser);
+                }
+                var key = new byte[32];
+                using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(key);
+                byte[] blob = ProtectedData.Protect(key, Encoding.UTF8.GetBytes("eve-manifest-v2"), DataProtectionScope.CurrentUser);
+                try
+                {
+                    using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        fs.Write(blob, 0, blob.Length);
+                        fs.Flush(true);
+                    }
+                    return key;
+                }
+                catch (IOException)
+                {
+                    if (IsReparsePoint(path)) throw new PersistenceException("Signing key file is a reparse point.");
+                    return ProtectedData.Unprotect(File.ReadAllBytes(path), Encoding.UTF8.GetBytes("eve-manifest-v2"), DataProtectionScope.CurrentUser);
+                }
+            }
+            catch (PersistenceException) { throw; }
+            catch (Exception ex)
+            {
+                throw new PersistenceException("Cannot access the EVE cryptographic signing key: " + ex.Message, ex);
+            }
+        }
+
+        public static string HmacSha256Hex(string data)
+        {
+            byte[] key = KeyProvider();
+            using (var h = new HMACSHA256(key))
+                return BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(data))).Replace("-", "").ToLowerInvariant();
+        }
+
+        public static bool ConstantTimeEquals(string a, string b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
+
+        public static bool IsReparsePoint(string path)
+        {
+            try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+            catch { return true; }
+        }
+
+        public static bool ValidateDirectorySafe(string dir, out string error)
+        {
+            error = "";
+            if (string.IsNullOrWhiteSpace(dir)) { error = "Empty directory path."; return false; }
+            try
+            {
+                string full = Path.GetFullPath(dir);
+                if (!Directory.Exists(full)) return true;
+                if (IsReparsePoint(full)) { error = "Directory is a reparse point: " + full; return false; }
+                string parent = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent) && IsReparsePoint(parent))
+                {
+                    error = "Parent directory is a reparse point: " + parent;
+                    return false;
+                }
+
+                if (!EnforceDirectoryAclAudit) return true;
+
+                var acl = Directory.GetAccessControl(full, AccessControlSections.Access);
+                var rules = acl.GetAccessRules(true, true, typeof(SecurityIdentifier));
+                string curSid = HostIdentity.UserSid;
+                foreach (FileSystemAccessRule r in rules)
+                {
+                    if (r.AccessControlType != AccessControlType.Allow) continue;
+                    string sid = r.IdentityReference != null ? r.IdentityReference.Value : "";
+                    if (string.IsNullOrEmpty(sid)) continue;
+                    if (BroadUnsafeSids.Contains(sid, StringComparer.OrdinalIgnoreCase))
+                    {
+                        if ((r.FileSystemRights & WriteRights) != 0)
+                        {
+                            error = "Directory grants write permissions to a broad Windows group (" + sid + ").";
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "Could not verify directory permissions: " + ex.Message;
+                return false;
+            }
+        }
+
+        public static void EnsureProtectedDirectory(string dir)
+        {
+            string err;
+            Directory.CreateDirectory(dir);
+            if (!ValidateDirectorySafe(dir, out err))
+                throw new PersistenceException(err);
+        }
+    }
+
+    // Independent allowlist authorizing ONLY EVE's known rule destinations in forward AND recovery paths.
+    // A valid checksum/HMAC still cannot authorize an arbitrary registry key or unpermitted operation.
+    public static class RecoveryPolicy
+    {
+        static readonly Regex SafeValName = new Regex("^[^\\\\/]{1,128}$", RegexOptions.Compiled);
+        static readonly Regex SafePathVal = new Regex("^[A-Za-z0-9 .:_\\\\/\\-()+&']{1,260}$", RegexOptions.Compiled);
+
+        public static bool ValidateEntry(JournalEntry e, out string error)
+        {
+            error = "";
+            if (e == null) { error = "Null journal entry."; return false; }
+            if (string.IsNullOrWhiteSpace(e.RuleId)) { error = "Missing RuleId in recovery entry."; return false; }
+
+            if (e.OpKind == "PowerPlan")
+            {
+                if (!e.RuleId.Equals("os.power_plan", StringComparison.OrdinalIgnoreCase))
+                { error = "Unauthorized rule for PowerPlan recovery: " + e.RuleId; return false; }
+                Guid g1, g2;
+                if (!Guid.TryParse((e.PreviousPlanGuid ?? "").Trim('{', '}'), out g1) || !Guid.TryParse((e.NewPlanGuid ?? "").Trim('{', '}'), out g2))
+                { error = "Invalid power plan GUID in recovery entry."; return false; }
+                return true;
+            }
+
+            if (e.OpKind != "Registry") { error = "Unsupported recovery operation kind: " + e.OpKind; return false; }
+            if (e.View != "Registry64") { error = "Unsupported registry view in recovery entry: " + e.View; return false; }
+            if (e.Hive != "HKCU" && e.Hive != "HKLM") { error = "Unsupported registry hive: " + e.Hive; return false; }
+            if (string.IsNullOrEmpty(e.SubKey) || e.SubKey.Contains("..") || string.IsNullOrEmpty(e.ValueName))
+            { error = "Invalid registry path in recovery entry."; return false; }
+
+            if (e.ExistedBefore)
+            {
+                RegistryValueKind ok;
+                if (!Enum.TryParse<RegistryValueKind>(e.OriginalKind, out ok) || ok == RegistryValueKind.Unknown || ok == RegistryValueKind.None)
+                { error = "Unsupported original value kind in recovery entry: " + e.OriginalKind; return false; }
+            }
+            if (e.NewKind != "Deleted")
+            {
+                RegistryValueKind nk;
+                if (!Enum.TryParse<RegistryValueKind>(e.NewKind, out nk) || nk == RegistryValueKind.Unknown || nk == RegistryValueKind.None)
+                { error = "Unsupported target value kind in recovery entry: " + e.NewKind; return false; }
+            }
+
+            string rid = e.RuleId.ToLowerInvariant();
+            switch (rid)
+            {
+                case "os.game_mode":
+                    if (e.Hive == "HKCU" && Eq(e.SubKey, @"Software\Microsoft\GameBar") && Eq(e.ValueName, "AllowAutoGameMode")) return true;
+                    break;
+                case "debloat.game_dvr_capture":
+                    if (e.Hive == "HKCU" && Eq(e.SubKey, @"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR") && Eq(e.ValueName, "AppCaptureEnabled")) return true;
+                    break;
+                case "debloat.startup_and_launchers":
+                    if (e.Hive == "HKCU" && Eq(e.SubKey, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run") && SafeValName.IsMatch(e.ValueName)) return true;
+                    break;
+                case "gfx.directx_flip_model":
+                    if (e.Hive == "HKCU" && Eq(e.SubKey, @"Software\Microsoft\DirectX\UserGpuPreferences") && SafePathVal.IsMatch(e.ValueName)) return true;
+                    break;
+                case "gfx.windowed_game_optimizations":
+                    if (e.Hive == "HKCU" && Eq(e.SubKey, @"Software\Microsoft\DirectX\UserGpuPreferences") && Eq(e.ValueName, "DirectXUserGlobalSettings")) return true;
+                    break;
+                case "gfx.fullscreen_optimizations":
+                    if (e.Hive == "HKCU" && Eq(e.SubKey, @"System\GameConfigStore") &&
+                        (Eq(e.ValueName, "GameDVR_FSEBehaviorMode") || Eq(e.ValueName, "GameDVR_HonorUserFSEBehaviorMode") || Eq(e.ValueName, "GameDVR_DXGIHonorFSEWindowsCompatible")))
+                        return true;
+                    break;
+                case "gfx.mpo_default":
+                    if (e.Hive == "HKLM" && Eq(e.SubKey, @"SOFTWARE\Microsoft\Windows\Dwm") && Eq(e.ValueName, "OverlayTestMode")) return true;
+                    break;
+                case "storage.trim_enabler":
+                    if (e.Hive == "HKLM" && Eq(e.SubKey, @"SYSTEM\CurrentControlSet\Control\FileSystem") && Eq(e.ValueName, "NtfsDisableDeleteNotify")) return true;
+                    break;
+                case "cpu.timer_and_throttling":
+                    if (e.Hive == "HKLM" && ((Eq(e.SubKey, @"SYSTEM\CurrentControlSet\Control\Session Manager\kernel") && Eq(e.ValueName, "GlobalTimerResolutionRequests")) ||
+                        (Eq(e.SubKey, @"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling") && Eq(e.ValueName, "PowerThrottlingOff"))))
+                        return true;
+                    break;
+                case "os.sysmain_ssd":
+                    if (e.Hive == "HKLM" && Eq(e.SubKey, @"SYSTEM\CurrentControlSet\Services\SysMain") && Eq(e.ValueName, "Start")) return true;
+                    break;
+            }
+            error = "Unauthorized registry target in recovery journal (" + e.RuleId + " -> " + e.Hive + "\\" + e.SubKey + "\\" + e.ValueName + ").";
+            return false;
+        }
+
+        public static bool RequiresElevation(JournalSession s)
+        {
+            if (s == null || s.Entries == null) return false;
+            return s.Entries.Any(e => e.OpKind == "PowerPlan" || string.Equals(e.Hive, "HKLM", StringComparison.OrdinalIgnoreCase));
+        }
+
+        static bool Eq(string a, string b) { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
+    }
+
     // Durable, checksummed, atomic file writes. A reader never observes a half-written file, and a corrupt
     // primary file falls back to the previous generation (.bak) before the caller treats it as lost.
     public static class DurableFile
@@ -37,7 +334,10 @@ namespace Eve.Core
         public static void WriteChecksummed(string path, string payload)
         {
             string dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            if (!string.IsNullOrEmpty(dir)) RecoverySecurity.EnsureProtectedDirectory(dir);
+            if (File.Exists(path) && RecoverySecurity.IsReparsePoint(path))
+                throw new PersistenceException("Refusing to write through reparse point: " + Path.GetFileName(path));
+
             string framed = payload + Marker + Sha256Hex(payload);
             byte[] bytes = new UTF8Encoding(false).GetBytes(framed);
             string tmp = path + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
@@ -77,12 +377,14 @@ namespace Eve.Core
             payload = null;
             try
             {
+                if (RecoverySecurity.IsReparsePoint(path)) return false;
+                if (new FileInfo(path).Length > 16 * 1024 * 1024) return false;
                 string text = File.ReadAllText(path, Encoding.UTF8);
                 int idx = text.LastIndexOf(Marker, StringComparison.Ordinal);
                 if (idx < 0) return false;
                 string body = text.Substring(0, idx);
                 string hash = text.Substring(idx + Marker.Length).Trim();
-                if (!string.Equals(hash, Sha256Hex(body), StringComparison.OrdinalIgnoreCase)) return false;
+                if (!RecoverySecurity.ConstantTimeEquals(hash, Sha256Hex(body))) return false;
                 payload = body;
                 return true;
             }
@@ -161,12 +463,16 @@ namespace Eve.Core
 
     public class JournalSession
     {
-        public int SchemaVersion = 1;
+        public int SchemaVersion = 2;
         public string SessionId = "";
+        public string ManifestId = "";
+        public string HostId = "";
         public string UserSid = "";
         public string CreatedUtc = "";
         public string State = "Open";               // Open | Completed | RolledBack | RolledBackWithConflicts | RecoveryRequired
         public List<JournalEntry> Entries = new List<JournalEntry>();
+        public string EntryAuthHmac = "";           // HMAC-SHA256 over immutable header + entry operations/originals
+        public string SessionHmac = "";             // HMAC-SHA256 over full mutable session state
     }
 
     public class RollbackReport
@@ -192,14 +498,28 @@ namespace Eve.Core
             Journal = journal; Session = session; _lock = lockStream;
         }
 
-        // Write-ahead: the entry is durable on disk BEFORE the caller mutates anything.
+        // Write-ahead: validates destination allowlist and persists EntryAuthHmac BEFORE mutating OS state.
         public JournalEntry Append(JournalEntry e)
         {
+            string policyErr;
+            if (!RecoveryPolicy.ValidateEntry(e, out policyErr))
+                throw new UnauthorizedAccessException(policyErr);
+
             e.Seq = Session.Entries.Count + 1;
             e.Status = "Pending";
             Session.Entries.Add(e);
-            try { Journal.Save(Session); }
-            catch { Session.Entries.Remove(e); throw; }
+            string prevAuth = Session.EntryAuthHmac;
+            try
+            {
+                Session.EntryAuthHmac = RecoveryJournal.ComputeEntryAuthHmac(Session);
+                Journal.Save(Session);
+            }
+            catch
+            {
+                Session.Entries.Remove(e);
+                Session.EntryAuthHmac = prevAuth;
+                throw;
+            }
             return e;
         }
 
@@ -211,7 +531,6 @@ namespace Eve.Core
             Journal.Save(Session);
         }
 
-        // Disposing WITHOUT SetState leaves the session Open, exactly like a process that died mid-session.
         public void Dispose()
         {
             if (_lock != null) { _lock.Dispose(); _lock = null; }
@@ -226,7 +545,7 @@ namespace Eve.Core
         public string Dir { get; private set; }
         public RecoveryJournal(string dir) { Dir = dir; }
 
-        string SessionPath(string id)
+        public string SessionPath(string id)
         {
             if (string.IsNullOrEmpty(id) || !IdRegex.IsMatch(id)) throw new PersistenceException("Invalid journal session id.");
             return Path.Combine(Dir, id + ".journal.json");
@@ -236,8 +555,13 @@ namespace Eve.Core
 
         FileStream AcquireLock()
         {
-            try { Directory.CreateDirectory(Dir); }
-            catch (Exception ex) { throw new PersistenceException("Recovery journal location is not writable: " + ex.Message, ex); }
+            try { RecoverySecurity.EnsureProtectedDirectory(Dir); }
+            catch (PersistenceException) { throw; }
+            catch (Exception ex) { throw new PersistenceException("Recovery journal location is not safe/writable: " + ex.Message, ex); }
+
+            if (File.Exists(LockPath) && RecoverySecurity.IsReparsePoint(LockPath))
+                throw new PersistenceException("Recovery lock file is a reparse point.");
+
             try
             {
                 return new FileStream(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
@@ -254,13 +578,51 @@ namespace Eve.Core
             }
         }
 
-        public JournalSessionHandle BeginSession(string sessionId, string userSid)
+        internal static string CanonicalImmutable(JournalSession s)
         {
-            SessionPath(sessionId); // validates id
+            var sb = new StringBuilder();
+            sb.Append("j").Append(s.SchemaVersion).Append('|').Append(s.SessionId).Append('|').Append(s.ManifestId)
+              .Append('|').Append(s.HostId).Append('|').Append(s.UserSid).Append('|').Append(s.CreatedUtc);
+            foreach (var e in s.Entries)
+            {
+                sb.Append('\n').Append(e.Seq).Append('|').Append(e.RuleId).Append('|').Append(e.OpKind)
+                  .Append('|').Append(e.Hive).Append('|').Append(e.SubKey).Append('|').Append(e.ValueName)
+                  .Append('|').Append(e.View).Append('|').Append(e.ExistedBefore ? 1 : 0)
+                  .Append('|').Append(e.OriginalKind).Append('|').Append(e.OriginalEncoded)
+                  .Append('|').Append(e.NewKind).Append('|').Append(e.NewEncoded)
+                  .Append('|').Append(e.PreviousPlanGuid).Append('|').Append(e.NewPlanGuid);
+            }
+            return sb.ToString();
+        }
+
+        internal static string CanonicalFullState(JournalSession s)
+        {
+            var sb = new StringBuilder(CanonicalImmutable(s));
+            sb.Append("||").Append(s.State);
+            foreach (var e in s.Entries)
+                sb.Append('|').Append(e.Seq).Append(':').Append(e.Status).Append(':').Append(e.Error);
+            return sb.ToString();
+        }
+
+        public static string ComputeEntryAuthHmac(JournalSession s) { return RecoverySecurity.HmacSha256Hex(CanonicalImmutable(s)); }
+        public static string ComputeSessionHmac(JournalSession s) { return RecoverySecurity.HmacSha256Hex(CanonicalFullState(s)); }
+
+        public JournalSessionHandle BeginSession(string sessionId, string userSid, string manifestId = null)
+        {
+            SessionPath(sessionId);
             FileStream lk = AcquireLock();
             try
             {
-                var s = new JournalSession { SessionId = sessionId, UserSid = userSid ?? "", CreatedUtc = DateTime.UtcNow.ToString("o") };
+                var s = new JournalSession
+                {
+                    SchemaVersion = 2,
+                    SessionId = sessionId,
+                    ManifestId = string.IsNullOrEmpty(manifestId) ? sessionId : manifestId,
+                    HostId = HostIdentity.HostId,
+                    UserSid = string.IsNullOrEmpty(userSid) ? HostIdentity.UserSid : userSid,
+                    CreatedUtc = DateTime.UtcNow.ToString("o")
+                };
+                s.EntryAuthHmac = ComputeEntryAuthHmac(s);
                 Save(s);
                 return new JournalSessionHandle(this, s, lk);
             }
@@ -278,25 +640,67 @@ namespace Eve.Core
         {
             try { using (AcquireLock()) { return false; } }
             catch (SessionBusyException) { return true; }
+            catch (PersistenceException) { return false; }
         }
 
         public void Save(JournalSession s)
         {
-            try { DurableFile.WriteChecksummed(SessionPath(s.SessionId), Js.Serialize(s)); }
+            try
+            {
+                string dirErr;
+                RecoverySecurity.EnsureProtectedDirectory(Dir);
+                if (!RecoverySecurity.ValidateDirectorySafe(Dir, out dirErr))
+                    throw new PersistenceException(dirErr);
+                s.SessionHmac = ComputeSessionHmac(s);
+                DurableFile.WriteChecksummed(SessionPath(s.SessionId), Js.Serialize(s));
+            }
             catch (PersistenceException) { throw; }
             catch (Exception ex) { throw new PersistenceException("Could not persist recovery journal: " + ex.Message, ex); }
         }
 
         public JournalSession Load(string sessionId)
         {
+            string dirErr;
+            if (!RecoverySecurity.ValidateDirectorySafe(Dir, out dirErr))
+                throw new PersistenceException("Recovery journal directory failed security verification: " + dirErr);
+
             bool usedBackup;
             string payload = DurableFile.ReadValidated(SessionPath(sessionId), out usedBackup);
             if (payload == null) throw new PersistenceException("Recovery journal not found for session " + sessionId);
             JournalSession s;
             try { s = Js.Deserialize<JournalSession>(payload); }
             catch (Exception ex) { throw new PersistenceException("Recovery journal is unreadable: " + ex.Message, ex); }
-            if (s == null || s.SchemaVersion != 1 || !string.Equals(s.SessionId, sessionId, StringComparison.Ordinal) || s.Entries == null)
-                throw new PersistenceException("Recovery journal failed schema validation.");
+
+            if (s == null || s.SchemaVersion != 2 || !string.Equals(s.SessionId, sessionId, StringComparison.Ordinal) ||
+                string.IsNullOrEmpty(s.ManifestId) || s.Entries == null)
+                throw new PersistenceException("Recovery journal failed schema v2 validation.");
+
+            if (!string.Equals(s.HostId, HostIdentity.HostId, StringComparison.Ordinal))
+                throw new PersistenceException("Recovery journal belongs to a different Windows installation.");
+            string curSid = HostIdentity.UserSid;
+            if (string.IsNullOrEmpty(curSid) || !string.Equals(s.UserSid, curSid, StringComparison.Ordinal))
+                throw new PersistenceException("Recovery journal belongs to a different Windows user account (" + s.UserSid + ").");
+
+            DateTime created;
+            if (!DateTime.TryParse(s.CreatedUtc ?? "", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out created))
+                throw new PersistenceException("Recovery journal is missing a valid creation timestamp.");
+
+            string expectedEntryHmac = ComputeEntryAuthHmac(s);
+            if (!RecoverySecurity.ConstantTimeEquals(expectedEntryHmac, s.EntryAuthHmac ?? ""))
+                throw new PersistenceException("Recovery journal authorization HMAC mismatch — entries may have been altered.");
+            string expectedSessionHmac = ComputeSessionHmac(s);
+            if (!RecoverySecurity.ConstantTimeEquals(expectedSessionHmac, s.SessionHmac ?? ""))
+                throw new PersistenceException("Recovery journal state HMAC mismatch — metadata may have been tampered with.");
+
+            var seenSeq = new HashSet<int>();
+            foreach (var e in s.Entries)
+            {
+                if (!seenSeq.Add(e.Seq) || e.Seq <= 0)
+                    throw new PersistenceException("Recovery journal contains invalid or duplicate sequence numbers.");
+                string policyErr;
+                if (!RecoveryPolicy.ValidateEntry(e, out policyErr))
+                    throw new PersistenceException(policyErr);
+            }
             return s;
         }
 
@@ -304,6 +708,8 @@ namespace Eve.Core
         {
             var ids = new List<string>();
             if (!Directory.Exists(Dir)) return ids;
+            string dirErr;
+            if (!RecoverySecurity.ValidateDirectorySafe(Dir, out dirErr)) return ids;
             foreach (var f in Directory.GetFiles(Dir, "*.journal.json"))
             {
                 string name = Path.GetFileName(f);
@@ -323,9 +729,8 @@ namespace Eve.Core
             return ga == gb;
         }
 
-        // Reverse-order restoration of every journaled operation. Never overwrites a value that was changed by
-        // someone else after EVE's change (reported as Conflict). RolledBack is reported ONLY when every
-        // operation was restored and read back successfully.
+        // Reverse-order restoration of every validated, authorized journal entry. Never overwrites a value modified
+        // outside EVE (reported as Conflict). Sets RolledBack ONLY when every entry is restored and read back cleanly.
         public static RollbackReport Run(JournalSessionHandle handle, ISystemMutator inner)
         {
             var rep = new RollbackReport { SessionId = handle.Session.SessionId };
@@ -333,7 +738,16 @@ namespace Eve.Core
             foreach (var e in entries)
             {
                 if (e.Status == "RolledBack" || e.Status == "NotApplied") continue;
-                string before = e.Status;
+                string policyErr;
+                if (!RecoveryPolicy.ValidateEntry(e, out policyErr))
+                {
+                    e.Status = "RollbackFailed";
+                    e.Error = policyErr;
+                    rep.Failed++;
+                    rep.Messages.Add(policyErr);
+                    continue;
+                }
+
                 string next;
                 try { next = RestoreEntry(e, inner); }
                 catch (Exception ex) { e.Error = ex.Message; next = "RollbackFailed"; }
@@ -342,7 +756,7 @@ namespace Eve.Core
                 else if (next == "NotApplied") rep.NotApplied++;
                 else if (next == "Conflict") { rep.Conflicts++; rep.Messages.Add(Describe(e) + ": " + e.Error); }
                 else { rep.Failed++; rep.Messages.Add(Describe(e) + ": " + e.Error); }
-                try { handle.Persist(); } catch { /* keep restoring; final state save below reports the failure */ }
+                try { handle.Persist(); } catch { }
             }
 
             if (handle.Session.Entries.Any(x => x.Status == "RollbackFailed" || x.Status == "Pending" || x.Status == "Applied")) rep.State = "RecoveryRequired";
@@ -418,8 +832,8 @@ namespace Eve.Core
         }
     }
 
-    // Wraps the real mutator. Every modification is recorded in the durable journal BEFORE it happens, so an
-    // exception or crash halfway through a multi-operation rule never loses the originals of earlier writes.
+    // Wraps the real mutator. Every modification is authorized and recorded in the HMAC-signed write-ahead
+    // journal BEFORE touching OS state, so an interruption halfway through never loses recovery data.
     public class JournalingMutator : ISystemMutator
     {
         public ISystemMutator Inner { get; private set; }
@@ -447,7 +861,7 @@ namespace Eve.Core
             var entry = NewRegistryEntry(h, sk, vn);
             entry.NewKind = k.ToString();
             entry.NewEncoded = RegValueCodec.Encode(v, k);
-            session.Append(entry);                       // durable BEFORE the write; throws PersistenceException on failure
+            session.Append(entry);                       // policy-validated + HMAC-signed BEFORE OS mutation
             RegistryChangeRecord rec;
             try { rec = Inner.WriteRegistry(h, sk, vn, v, k, false); }
             catch { ClassifyAfterFailure(session, entry, h); throw; }
@@ -460,7 +874,7 @@ namespace Eve.Core
             if (dryRun) return Inner.DeleteRegistry(h, sk, vn, true);
             object cv; RegistryValueKind ck;
             if (!Inner.TryReadRegistry(h, sk, vn, out cv, out ck))
-                return Inner.DeleteRegistry(h, sk, vn, false); // nothing exists: no-op, nothing to journal
+                return Inner.DeleteRegistry(h, sk, vn, false); // nothing exists: no-op
             var session = RequireSession();
             var entry = NewRegistryEntry(h, sk, vn);
             entry.NewKind = "Deleted";
@@ -485,7 +899,7 @@ namespace Eve.Core
             Guid gp, gn;
             if (Guid.TryParse(prev.Trim('{', '}'), out gp) && Guid.TryParse((guid ?? "").Trim('{', '}'), out gn) && gp == gn)
             {
-                error = ""; return true; // already active: nothing to change or journal
+                error = ""; return true;
             }
             var entry = new JournalEntry
             {
@@ -527,13 +941,7 @@ namespace Eve.Core
         void FinishApplied(JournalSessionHandle session, JournalEntry entry)
         {
             entry.Status = "Applied";
-            try { session.Persist(); }
-            catch (PersistenceException)
-            {
-                // The change DID happen but we could not record that. The entry stays Pending on disk, which recovery
-                // classifies by comparing live state. Abort the session so it gets rolled back.
-                throw;
-            }
+            session.Persist();
         }
 
         void ClassifyAfterFailure(JournalSessionHandle session, JournalEntry entry, RegistryHive h)
@@ -545,7 +953,7 @@ namespace Eve.Core
                 bool unchanged = entry.ExistedBefore
                     ? (exists && ck.ToString() == entry.OriginalKind && RegValueCodec.Encode(cv, ck) == entry.OriginalEncoded)
                     : !exists;
-                entry.Status = unchanged ? "NotApplied" : "Applied"; // uncertain => treat as applied so rollback inspects it
+                entry.Status = unchanged ? "NotApplied" : "Applied";
                 session.Persist();
             }
             catch { }

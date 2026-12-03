@@ -473,25 +473,52 @@ namespace Eve.Core
                 Summary = model.ReconciliationLog.Count == 0 ? "No cross-system conflicts detected." : string.Join(" | ", model.ReconciliationLog),
                 TechnicalEvidence = "Synthesized " + model.Facts.Count + " facts across 7 subsystems."
             });
+
+            string unresolvedMsg;
+            bool hasUnresolved = HasUnresolvedRecovery(out unresolvedMsg);
+            if (hasUnresolved)
+            {
+                s8.Checks.Add(new StageCheckRecord
+                {
+                    CheckId = "recovery.unresolved",
+                    Title = "Unresolved recovery state",
+                    Outcome = CheckOutcome.Investigate,
+                    MetricBadge = "Recovery required",
+                    Summary = unresolvedMsg,
+                    Consequence = "EVE blocks new tuning changes until prior modifications are verified or restored.",
+                    TechnicalEvidence = "Recovery journal check reported incomplete, tampered, or unreadable state.",
+                    CanIgnore = false
+                });
+                s8.Activities.Add("Unresolved recovery: " + unresolvedMsg);
+            }
+
             s8.Activities.Add("Generated " + model.Hypotheses.Count + " cross-component hypotheses");
             if (model.ReconciliationLog.Count == 0) s8.Activities.Add("No cross-system conflicts detected");
             else s8.Activities.AddRange(model.ReconciliationLog);
-            s8.Status = StageStatus.Complete;
-            s8.Summary = "Complete";
+            s8.Status = hasUnresolved ? StageStatus.Investigate : StageStatus.Complete;
+            s8.Summary = hasUnresolved ? "Recovery required" : "Complete";
             if (onStageUpdate != null) onStageUpdate(s8);
 
             // Compute exact, consistent counts from Checks & Evaluations (ZERO contradictions!)
             var actionableChecks = model.Stages.SelectMany(st => st.Checks).ToList();
             int invCount = actionableChecks.Count(c => c.Outcome == CheckOutcome.Investigate);
             int measCount = actionableChecks.Count(c => c.Outcome == CheckOutcome.MeasurementNeeded);
-            int autoFixes = evals.Count(e => e.IsApplicable && !e.AlreadyOptimal && !e.ExcludedByUser && !e.SuppressedByReconciliation && e.Meta.Class == InterventionClass.Automatic);
-            int optFixes = evals.Count(e => e.IsApplicable && !e.AlreadyOptimal && !e.ExcludedByUser && !e.SuppressedByReconciliation && e.Meta.Class == InterventionClass.Optional);
+            int autoFixes = hasUnresolved ? 0 : evals.Count(e => e.IsApplicable && !e.AlreadyOptimal && !e.ExcludedByUser && !e.SuppressedByReconciliation && e.Meta.Class == InterventionClass.Automatic);
+            int optFixes = hasUnresolved ? 0 : evals.Count(e => e.IsApplicable && !e.AlreadyOptimal && !e.ExcludedByUser && !e.SuppressedByReconciliation && e.Meta.Class == InterventionClass.Optional);
             int guidedCount = evals.Count(e => e.IsApplicable && !e.AlreadyOptimal && !e.ExcludedByUser && !e.SuppressedByReconciliation && e.Meta.Class == InterventionClass.Guided);
 
             SystemCondition cond;
             string headline, subtext, primaryLabel, primaryKind;
 
-            if (State.LastVerification == VerificationOutcome.RestartRequired)
+            if (hasUnresolved)
+            {
+                cond = SystemCondition.AttentionNeeded;
+                headline = "Recovery required";
+                subtext = unresolvedMsg;
+                primaryLabel = "Refresh status";
+                primaryKind = "triage";
+            }
+            else if (State.LastVerification == VerificationOutcome.RestartRequired)
             {
                 cond = SystemCondition.RestartRequired;
                 headline = "Restart required";
@@ -744,6 +771,9 @@ namespace Eve.Core
 
         public TuningSessionRecord ExecuteManifest(ExecutionManifest manifest)
         {
+            if (manifest != null && manifest.Purpose == "Rollback")
+                throw new ManifestRejectedException("Use ExecuteRollbackManifest() for recovery manifests.");
+
             if (!manifest.DryRun && _rawMutator.IsSimulationOnly)
                 throw new InvalidOperationException("Cannot execute non-dry-run manifest against read-only simulation provider.");
 
@@ -757,8 +787,9 @@ namespace Eve.Core
                 if (_journal.IsLockHeld())
                     throw new SessionBusyException("Another EVE tuning or recovery session is currently active.");
 
-                if (State.Sessions.Any(s => s.RollbackState == "RecoveryRequired"))
-                    throw new InvalidOperationException("A previous session requires recovery before starting a new tuning session.");
+                string unresolvedErr;
+                if (HasUnresolvedRecovery(out unresolvedErr))
+                    throw new InvalidOperationException("Previous session requires recovery before starting a new tuning session: " + unresolvedErr);
 
                 if (!FixCompiler.TryConsume(manifest, out err))
                     throw new ManifestRejectedException(err);
@@ -773,6 +804,34 @@ namespace Eve.Core
                 manifest.DryRun,
                 liveReport,
                 null);
+        }
+
+        public ElevatedExecutionResult ExecuteRollbackManifest(ExecutionManifest manifest)
+        {
+            var res = new ElevatedExecutionResult { ManifestId = manifest != null ? manifest.ManifestId : "", UsedElevation = _rawMutator.IsElevated };
+            if (_rawMutator.IsSimulationOnly)
+                throw new InvalidOperationException("Cannot execute recovery manifest against read-only simulation provider.");
+
+            string err;
+            if (!FixCompiler.VerifyIntegrity(manifest, null, out err))
+                throw new ManifestRejectedException(err);
+            if (manifest.Purpose != "Rollback")
+                throw new ManifestRejectedException("Schema: expected a rollback manifest.");
+
+            if (_journal.IsLockHeld())
+                throw new SessionBusyException("Another EVE tuning or recovery session is currently active.");
+            if (!FixCompiler.TryConsume(manifest, out err))
+                throw new ManifestRejectedException(err);
+
+            bool ok = RollbackSession(manifest.TargetSessionId);
+            res.Rollback = LastRollbackReport;
+            res.RollbackState = LastRollbackReport != null ? LastRollbackReport.State : "";
+            res.Completed = ok;
+            if (!ok && LastRollbackReport != null && LastRollbackReport.Messages.Count > 0)
+                res.ErrorMessage = string.Join("; ", LastRollbackReport.Messages.Take(3));
+            else if (!ok)
+                res.ErrorMessage = "Recovery could not be completed.";
+            return res;
         }
 
         // STAGE 9: Resolution (Transactional, Write-Ahead Journaled, Idempotent, DryRun-capable)
@@ -794,6 +853,9 @@ namespace Eve.Core
             {
                 if (_journal.IsLockHeld())
                     throw new SessionBusyException("Another EVE tuning or recovery session is currently active.");
+                string unresolvedErr;
+                if (HasUnresolvedRecovery(out unresolvedErr))
+                    throw new InvalidOperationException("Previous session requires recovery before starting a new tuning session: " + unresolvedErr);
                 SaveStateOrThrow();
             }
 
@@ -1100,63 +1162,266 @@ namespace Eve.Core
             }
         }
 
+        public bool HasUnresolvedRecovery()
+        {
+            string ignored;
+            return HasUnresolvedRecovery(out ignored);
+        }
+
+        public bool HasUnresolvedRecovery(out string summary)
+        {
+            summary = "";
+            var reqSess = State.Sessions.LastOrDefault(s => !s.RolledBack && s.RollbackState == "RecoveryRequired");
+            if (reqSess != null)
+            {
+                summary = string.IsNullOrEmpty(reqSess.FailureReason)
+                    ? ("Session " + reqSess.SessionId + " requires recovery.")
+                    : reqSess.FailureReason;
+                return true;
+            }
+
+            if (Directory.Exists(_journal.Dir))
+            {
+                string dirErr;
+                if (!RecoverySecurity.ValidateDirectorySafe(_journal.Dir, out dirErr))
+                {
+                    summary = "Recovery journal directory failed security verification: " + dirErr;
+                    return true;
+                }
+                foreach (var f in Directory.GetFiles(_journal.Dir, "*.journal.json"))
+                {
+                    string name = Path.GetFileName(f);
+                    string sid = name.Substring(0, name.Length - ".journal.json".Length);
+                    try
+                    {
+                        var js = _journal.Load(sid);
+                        if (js.State == "Open" || js.State == "RecoveryRequired")
+                        {
+                            summary = "Interrupted or unfinished tuning session " + sid + " requires recovery.";
+                            return true;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        summary = "Recovery journal " + sid + " could not be validated: " + ex.Message;
+                        return true;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(State.UnresolvedRecoverySummary))
+            {
+                summary = State.UnresolvedRecoverySummary;
+                return true;
+            }
+            return false;
+        }
+
+        public string ResolveRollbackTargetId(string sessionId = null)
+        {
+            if (!string.IsNullOrEmpty(sessionId)) return sessionId;
+            var rec = State.Sessions.LastOrDefault(s => !s.RolledBack && s.RollbackState == "RecoveryRequired");
+            if (rec != null) return rec.SessionId;
+            var active = State.Sessions.LastOrDefault(s => !s.RolledBack && s.Outcome == "Completed");
+            if (active != null) return active.SessionId;
+
+            foreach (var sid in _journal.ListSessionIds().OrderByDescending(x => x, StringComparer.Ordinal))
+            {
+                try
+                {
+                    var js = _journal.Load(sid);
+                    if (js.State == "Open" || js.State == "RecoveryRequired" || js.State == "Completed")
+                        return sid;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        public bool RequiresElevationForRollback(string sessionId = null)
+        {
+            string sid = ResolveRollbackTargetId(sessionId);
+            if (string.IsNullOrEmpty(sid)) return false;
+            try
+            {
+                var js = _journal.Load(sid);
+                return RecoveryPolicy.RequiresElevation(js);
+            }
+            catch
+            {
+                var sess = State.Sessions.FirstOrDefault(s => s.SessionId == sid);
+                if (sess != null)
+                    return sess.Results.Any(r => r.RuleId == "os.power_plan" || r.Changes.Any(c => string.Equals(c.Hive, "HKLM", StringComparison.OrdinalIgnoreCase)));
+                return false;
+            }
+        }
+
         public string ReconcileInterruptedSessions()
         {
             if (_rawMutator.IsSimulationOnly) return "";
             if (_journal.IsLockHeld()) return "Recovery skipped: another worker is active.";
+
             int fixedCount = 0;
-            foreach (string sid in _journal.ListSessionIds())
+            var alerts = new List<string>();
+            if (Directory.Exists(_journal.Dir))
             {
-                JournalSession js;
-                try { js = _journal.Load(sid); }
-                catch { continue; }
-                if (js.State == "Open" || js.State == "RecoveryRequired")
+                string dirErr;
+                if (!RecoverySecurity.ValidateDirectorySafe(_journal.Dir, out dirErr))
                 {
-                    using (var jh = _journal.OpenForRecovery(sid))
+                    State.UnresolvedRecoverySummary = "Recovery journal directory failed security check: " + dirErr;
+                    SaveState();
+                    return State.UnresolvedRecoverySummary;
+                }
+
+                var files = Directory.GetFiles(_journal.Dir, "*.journal.json").OrderBy(f => f, StringComparer.Ordinal).ToList();
+                foreach (var f in files)
+                {
+                    string name = Path.GetFileName(f);
+                    string sid = name.Substring(0, name.Length - ".journal.json".Length);
+                    JournalSession js;
+                    try { js = _journal.Load(sid); }
+                    catch (Exception ex)
                     {
-                        var rb = JournalRollback.Run(jh, _rawMutator);
-                        LastRollbackReport = rb;
-                        var stSess = State.Sessions.FirstOrDefault(s => s.SessionId == sid);
-                        if (stSess != null)
+                        string msg = "Recovery journal '" + sid + "' is unreadable or failed security validation: " + ex.Message;
+                        alerts.Add(msg);
+                        MarkSessionRecoveryRequired(sid, msg);
+                        continue;
+                    }
+
+                    if (js.State == "Open" || js.State == "RecoveryRequired")
+                    {
+                        if (RecoveryPolicy.RequiresElevation(js) && !_rawMutator.IsElevated)
                         {
-                            stSess.RolledBack = rb.FullyRestored;
-                            stSess.RollbackState = rb.State;
-                            stSess.RolledBackAtUtc = DateTime.UtcNow;
+                            string msg = "Interrupted session '" + sid + "' modified administrator settings and requires elevated recovery.";
+                            alerts.Add(msg);
+                            MarkSessionRecoveryRequired(sid, msg);
+                            continue;
                         }
-                        fixedCount++;
+
+                        try
+                        {
+                            using (var jh = _journal.OpenForRecovery(sid))
+                            {
+                                var rb = JournalRollback.Run(jh, _rawMutator);
+                                LastRollbackReport = rb;
+                                var stSess = EnsureSessionRecord(sid);
+                                stSess.RolledBack = rb.FullyRestored;
+                                stSess.RollbackState = rb.State;
+                                stSess.RolledBackAtUtc = DateTime.UtcNow;
+                                if (!rb.FullyRestored)
+                                {
+                                    string msg = "Recovery incomplete for session '" + sid + "' (" + rb.State + "): " + string.Join("; ", rb.Messages.Take(2));
+                                    stSess.FailureReason = msg;
+                                    alerts.Add(msg);
+                                }
+                                else
+                                {
+                                    stSess.FailureReason = "";
+                                }
+                                fixedCount++;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            string msg = "Recovery failed for session '" + sid + "': " + ex.Message;
+                            alerts.Add(msg);
+                            MarkSessionRecoveryRequired(sid, msg);
+                        }
                     }
                 }
             }
-            if (fixedCount > 0) SaveState();
+
+            if (alerts.Count > 0)
+                State.UnresolvedRecoverySummary = string.Join(" | ", alerts);
+            else if (fixedCount > 0 && !State.Sessions.Any(s => !s.RolledBack && s.RollbackState == "RecoveryRequired"))
+                State.UnresolvedRecoverySummary = "";
+
+            if (fixedCount > 0 || alerts.Count > 0) SaveState();
+            if (alerts.Count > 0) return string.Join(" ", alerts);
             return fixedCount > 0 ? ("Reconciled " + fixedCount + " interrupted session(s).") : "";
+        }
+
+        TuningSessionRecord EnsureSessionRecord(string sid)
+        {
+            var st = State.Sessions.FirstOrDefault(s => s.SessionId == sid);
+            if (st == null)
+            {
+                st = new TuningSessionRecord { SessionId = sid, TimestampUtc = DateTime.UtcNow, Outcome = "Interrupted" };
+                State.Sessions.Add(st);
+            }
+            return st;
+        }
+
+        void MarkSessionRecoveryRequired(string sid, string reason)
+        {
+            var st = EnsureSessionRecord(sid);
+            st.RolledBack = false;
+            st.RollbackState = "RecoveryRequired";
+            st.FailureReason = reason;
         }
 
         public bool RollbackSession(string sessionId = null)
         {
-            var session = string.IsNullOrEmpty(sessionId)
-                ? State.Sessions.LastOrDefault(s => !s.RolledBack)
-                : State.Sessions.FirstOrDefault(s => s.SessionId == sessionId && !s.RolledBack);
-            if (session == null) return false;
+            string targetId = ResolveRollbackTargetId(sessionId);
+            if (string.IsNullOrEmpty(targetId)) return false;
+            var session = EnsureSessionRecord(targetId);
 
-            using (var jh = _journal.OpenForRecovery(session.SessionId))
+            try
             {
-                var rb = JournalRollback.Run(jh, _rawMutator);
-                LastRollbackReport = rb;
-                session.RolledBack = rb.FullyRestored;
-                session.RollbackState = rb.State;
-                session.RolledBackAtUtc = DateTime.UtcNow;
-                if (rb.FullyRestored)
+                using (var jh = _journal.OpenForRecovery(targetId))
                 {
-                    if (State.PendingRestartSessionId == session.SessionId) State.PendingRestartSessionId = "";
-                    State.LastVerification = VerificationOutcome.NotRun;
-                    State.LastVerificationSummary = "Session rolled back and verified";
+                    if (RecoveryPolicy.RequiresElevation(jh.Session) && !_rawMutator.IsElevated)
+                    {
+                        LastRollbackReport = new RollbackReport
+                        {
+                            SessionId = targetId,
+                            State = "RecoveryRequired",
+                            Messages = new List<string> { "Administrator approval is required to restore HKLM/power-plan settings." }
+                        };
+                        MarkSessionRecoveryRequired(targetId, LastRollbackReport.Messages[0]);
+                        State.UnresolvedRecoverySummary = LastRollbackReport.Messages[0];
+                        SaveState();
+                        return false;
+                    }
+
+                    var rb = JournalRollback.Run(jh, _rawMutator);
+                    LastRollbackReport = rb;
+                    session.RolledBack = rb.FullyRestored;
+                    session.RollbackState = rb.State;
+                    session.RolledBackAtUtc = DateTime.UtcNow;
+                    if (rb.FullyRestored)
+                    {
+                        session.FailureReason = "";
+                        if (State.PendingRestartSessionId == session.SessionId) State.PendingRestartSessionId = "";
+                        if (!State.Sessions.Any(s => !s.RolledBack && s.RollbackState == "RecoveryRequired"))
+                            State.UnresolvedRecoverySummary = "";
+                        State.LastVerification = VerificationOutcome.NotRun;
+                        State.LastVerificationSummary = "Session rolled back and verified";
+                    }
+                    else
+                    {
+                        session.FailureReason = string.Join("; ", rb.Messages.Take(2));
+                        State.UnresolvedRecoverySummary = "Rollback incomplete (" + rb.State + "): " + session.FailureReason;
+                        State.LastVerificationSummary = State.UnresolvedRecoverySummary;
+                    }
+                    SaveState();
+                    return rb.FullyRestored;
                 }
-                else
+            }
+            catch (Exception ex)
+            {
+                string msg = "Rollback blocked for session '" + targetId + "': " + ex.Message;
+                LastRollbackReport = new RollbackReport
                 {
-                    State.LastVerificationSummary = "Rollback incomplete (" + rb.State + ")";
-                }
+                    SessionId = targetId,
+                    State = "RecoveryRequired",
+                    Failed = 1,
+                    Messages = new List<string> { msg }
+                };
+                MarkSessionRecoveryRequired(targetId, msg);
+                State.UnresolvedRecoverySummary = msg;
                 SaveState();
-                return rb.FullyRestored;
+                return false;
             }
         }
 

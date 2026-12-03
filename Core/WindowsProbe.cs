@@ -348,6 +348,16 @@ namespace Eve.Core
             var mpo = ReadReg(RegistryHive.LocalMachine, @"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode");
             cap.Os.MpoDisabled = mpo is int ? ((int)mpo == 5) : (bool?)null;
 
+            var trim = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisableDeleteNotify");
+            if (trim is int) cap.Os.TrimDisabled = ((int)trim != 0);
+
+            var fseMode = ReadReg(RegistryHive.CurrentUser, @"System\GameConfigStore", "GameDVR_FSEBehaviorMode");
+            var fseHonor = ReadReg(RegistryHive.CurrentUser, @"System\GameConfigStore", "GameDVR_HonorUserFSEBehaviorMode");
+            var dxgiHonor = ReadReg(RegistryHive.CurrentUser, @"System\GameConfigStore", "GameDVR_DXGIHonorFSEWindowsCompatible");
+            cap.Os.FseGloballyDisabled = ((fseMode is int && (int)fseMode == 2) ||
+                                          (fseHonor is int && (int)fseHonor == 1) ||
+                                          (dxgiHonor is int && (int)dxgiHonor == 1));
+
             var pt = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff");
             cap.Os.PowerThrottlingOff = pt is int ? ((int)pt == 1) : (bool?)null;
 
@@ -360,7 +370,7 @@ namespace Eve.Core
             var dt = ReadReg(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Services\DiagTrack", "Start");
             cap.Os.DiagTrackDisabled = dt is int ? ((int)dt == 4) : (bool?)null;
 
-            // DirectX UserGpuPreferences
+            // DirectX UserGpuPreferences (per-app + Win11 22H2+ global DirectXUserGlobalSettings)
             try
             {
                 using (var k = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64).OpenSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences"))
@@ -372,6 +382,13 @@ namespace Eve.Core
                         }
             }
             catch { }
+
+            if (cap.Os.BuildNumber >= 22621)
+            {
+                string gset;
+                if (cap.DirectXFlipPreferences.TryGetValue("DirectXUserGlobalSettings", out gset))
+                    cap.Os.Win11WindowedGamesEnabled = DirectXFlipModelRule.HasSwapEffectUpgrade(gset);
+            }
 
             // Audio APO
             try
@@ -579,7 +596,7 @@ namespace Eve.Core
                 using (var k = b.OpenSubKey(subKey))
                 {
                     if (k == null) return false;
-                    value = k.GetValue(valueName);
+                    value = k.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
                     if (value == null) return false;
                     kind = k.GetValueKind(valueName);
                     return true;

@@ -434,7 +434,7 @@ namespace Eve.Ui
                         if (st.Status == StageStatus.Investigate || st.Status == StageStatus.FixAvailable)
                             _expandedStages.Add(st.StageNumber);
                         foreach (var chk in st.Checks)
-                            if (chk.IsFix && chk.IsAutoSelected)
+                            if (chk.IsFix && chk.IsAutoSelected && _lastReport.Condition != SystemCondition.AttentionNeeded)
                                 _selectedFixIds.Add(chk.ActionId);
                     }
 
@@ -573,10 +573,12 @@ namespace Eve.Ui
 
             Task.Run(() =>
             {
-                bool ok = _engine.RollbackSession();
-                var rb = _engine.LastRollbackReport;
+                var rbExec = FixCompiler.ExecuteRollback(_engine, null, msg =>
+                {
+                    Dispatcher.BeginInvoke(new Action(() => { _subtext.Text = msg; }));
+                });
                 var refreshed = _engine.ScanAndPlan(null, OperationMode.ComprehensiveTriage);
-                return new Tuple<bool, RollbackReport, EngineReport>(ok, rb, refreshed);
+                return new Tuple<ElevatedExecutionResult, EngineReport>(rbExec, refreshed);
             }).ContinueWith(t =>
             {
                 Dispatcher.BeginInvoke(new Action(() =>
@@ -586,13 +588,17 @@ namespace Eve.Ui
                     _undoBtn.IsEnabled = true;
                     if (t.Exception == null && t.Result != null)
                     {
-                        bool ok = t.Result.Item1;
-                        var rb = t.Result.Item2;
-                        _lastReport = t.Result.Item3;
+                        var rbExec = t.Result.Item1;
+                        _lastReport = t.Result.Item2;
                         RenderReport(_lastReport);
-                        if (!ok && rb != null)
+                        if (rbExec.UacCanceled)
                         {
-                            _subtext.Text = "Rollback incomplete (" + rb.State + "): " + string.Join("; ", rb.Messages.Take(2));
+                            _subtext.Text = "Administrator approval canceled. Original changes remain active.";
+                            EmitTrayState(MapReportToTrayState(_lastReport));
+                        }
+                        else if (!rbExec.Completed)
+                        {
+                            _subtext.Text = !string.IsNullOrEmpty(rbExec.ErrorMessage) ? rbExec.ErrorMessage : "Rollback could not complete cleanly.";
                             EmitTrayState(TrayVisualState.Attention);
                         }
                         else
@@ -626,15 +632,16 @@ namespace Eve.Ui
 
             var activeSess = _engine.State.Sessions.LastOrDefault(s => !s.RolledBack && s.Outcome == "Completed");
             var recoverySess = _engine.State.Sessions.LastOrDefault(s => !s.RolledBack && s.RollbackState == "RecoveryRequired");
+            bool unresolvedRec = r.Condition == SystemCondition.AttentionNeeded || recoverySess != null;
             bool hasRollback = activeSess != null || recoverySess != null;
             _undoBtn.Visibility = hasRollback ? Visibility.Visible : Visibility.Collapsed;
-            _undoBtn.Content = recoverySess != null ? "Retry Undo" : "Undo";
+            _undoBtn.Content = unresolvedRec ? "Retry Undo" : "Undo";
 
             double ramMb = Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024.0);
             string opText = r.Operation == OperationMode.ActiveInvestigation
                 ? "Investigation updated"
-                : (recoverySess != null
-                    ? "Recovery required"
+                : (unresolvedRec
+                    ? "Recovery required — tuning paused"
                     : (activeSess != null ? "Changes applied (" + _engine.State.LastVerification + ")" : "No changes applied"));
             if (!string.IsNullOrEmpty(_engine.StateLoadWarning)) opText = _engine.StateLoadWarning;
             _footerMeta.Text = string.Format("{0}\n{1:0.0} MB memory usage", opText, ramMb);
@@ -1316,7 +1323,8 @@ namespace Eve.Ui
         {
             base.OnStartup(e);
             _engine = new TrueTunerEngine(new WindowsSystemProbe(), new WindowsSystemMutator());
-            try { _engine.ReconcileInterruptedSessions(); } catch { }
+            try { _engine.ReconcileInterruptedSessions(); }
+            catch (Exception ex) { _engine.State.UnresolvedRecoverySummary = "Startup recovery check failed: " + ex.Message; }
             _win = new EveChecklistWindow(_engine, UpdateTrayIcon);
 
             _tray = new Forms.NotifyIcon { Text = "EVE — Standby" };

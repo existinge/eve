@@ -20,6 +20,7 @@ namespace Eve.Core
                 new DisplayCapabilitiesRule(),
                 new HagsAssessmentRule(),
                 new StorageHeadroomRule(),
+                new StorageTrimRule(),
                 new MemoryPressureAndBrowsersRule(),
                 new WindowsGameModeRule(),
                 new GameDvrCaptureDebloatRule(),
@@ -27,7 +28,10 @@ namespace Eve.Core
                 new DuplicateCaptureOverlayRule(),
                 new StartupAndLaunchersDebloatRule(),
                 new NetworkAndAudioCheckRule(),
-                new DirectXFlipModelRule()
+                new FullscreenOptimizationsRule(),
+                new MpoRestorationRule(),
+                new DirectXFlipModelRule(),
+                new WindowedGameOptimizationsRule()
             };
         }
     }
@@ -861,7 +865,8 @@ namespace Eve.Core
         public bool IsApplicable(SystemIntelligenceModel model, out string reason)
         {
             var cap = model.Capabilities;
-            if (cap.DiscoveredGameExes.Count == 0 && cap.DirectXFlipPreferences.Count == 0)
+            bool hasPerGamePrefs = cap.DirectXFlipPreferences.Keys.Any(k => !string.Equals(k, "DirectXUserGlobalSettings", StringComparison.OrdinalIgnoreCase));
+            if (cap.DiscoveredGameExes.Count == 0 && !hasPerGamePrefs)
             {
                 reason = "No game binaries discovered.";
                 return false;
@@ -1035,7 +1040,34 @@ namespace Eve.Core
         static bool HasMeasuredVarianceEvidence(SystemIntelligenceModel model)
         {
             return model != null && model.WorkloadSessions != null &&
-                   model.WorkloadSessions.Any(w => w.IsValidForComparison && (w.FrameTimeStdDevMs > w.AvgFrameTimeMs * 0.25 || w.StallCount33Ms >= 5));
+                   model.WorkloadSessions.Any(w => w.IsValidForComparison &&
+                       (w.ConfoundingFactors == null || w.ConfoundingFactors.Count == 0) &&
+                       (w.FrameTimeStdDevMs > w.AvgFrameTimeMs * 0.25 || w.StallCount33Ms >= 5));
+        }
+
+        // Frame-time variance alone does NOT establish a kernel timer issue: investigate competing explanations first!
+        public static string DiagnoseCompetingCauses(SystemIntelligenceModel model)
+        {
+            if (model == null || model.Capabilities == null) return "";
+            var cap = model.Capabilities;
+            var pg = cap.PrimaryGpu;
+
+            if (cap.IsThermallyConstrained || (pg != null && pg.IsThermallyThrottled == true) ||
+                (model.WorkloadSessions != null && model.WorkloadSessions.Any(w => w.AvgGpuTempC.HasValue && w.AvgGpuTempC.Value >= 83.0)))
+                return "thermal throttling / high GPU temperature under load";
+
+            if (cap.TotalRamGB > 0 && (cap.AvailableRamGB < 4.0 || (cap.AvailableRamGB / cap.TotalRamGB) < 0.22))
+                return "low available memory / paging headroom (<22% or <4 GB free)";
+
+            if (model.HasFact("media.duplicate_recorders"))
+                return "duplicate background capture engines";
+
+            var varianceSessions = (model.WorkloadSessions ?? new List<WorkloadCaptureSession>())
+                .Where(w => w.IsValidForComparison && (w.FrameTimeStdDevMs > w.AvgFrameTimeMs * 0.25 || w.StallCount33Ms >= 5)).ToList();
+            if (varianceSessions.Count > 0 && varianceSessions.All(w => (w.AvgGpuUtilPct.HasValue && w.AvgGpuUtilPct.Value >= 95.0) || (w.GpuBoundPct.HasValue && w.GpuBoundPct.Value >= 90.0)))
+                return "heavy GPU saturation (>=90% GPU-bound — GPU-limited rather than timer-limited)";
+
+            return "";
         }
 
         public bool IsApplicable(SystemIntelligenceModel model, out string reason)
@@ -1082,16 +1114,32 @@ namespace Eve.Core
                 };
             }
 
+            string competing = DiagnoseCompetingCauses(model);
+            if (!string.IsNullOrEmpty(competing))
+            {
+                return new RuleEvaluation
+                {
+                    Meta = Meta, IsApplicable = true,
+                    ApplicabilityReason = "Frame-time variance overlaps competing explanation (" + competing + "); timer tweak withheld.",
+                    AlreadyOptimal = true,
+                    CheckOutcome = CheckOutcome.MeasurementNeeded,
+                    MetricBadge = "Competing cause detected",
+                    ExcludedByUser = excludedByUser,
+                    CurrentStateSummary = "Variance confounded by " + competing,
+                    PlannedActionSummary = "Address or rule out " + competing + " before testing kernel timer policy changes"
+                };
+            }
+
             return new RuleEvaluation
             {
                 Meta = Meta, IsApplicable = true,
-                ApplicabilityReason = "Justified by captured workload frame-time variance on plugged-in Win11 desktop.",
+                ApplicabilityReason = "Frame-time variance measured on plugged-in Win11 desktop with thermal, memory, capture, and GPU-saturation causes cleared.",
                 AlreadyOptimal = false,
                 CheckOutcome = CheckOutcome.FixAvailable,
-                MetricBadge = "Experimental · variance detected",
+                MetricBadge = "Experimental · variance cleared",
                 ExcludedByUser = excludedByUser,
-                CurrentStateSummary = "Windows default (workload jitter detected)",
-                PlannedActionSummary = "Test GlobalTimerResolutionRequests=1 & PowerThrottlingOff=1 (isolated, requires restart)"
+                CurrentStateSummary = "Windows default (isolated workload jitter detected)",
+                PlannedActionSummary = "Test GlobalTimerResolutionRequests=1 & PowerThrottlingOff=1 (requires follow-up A/B workload verify)"
             };
         }
 
@@ -1440,6 +1488,329 @@ namespace Eve.Core
                 return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Failed, Detail = "Selected startup entry still present: " + string.Join(", ", notRemoved) };
 
             return new OperationVerification { RuleId = Meta.Id, Verdict = OperationVerdict.Verified, Detail = string.Format("Verified {0} selected startup entry(s) paused.", result.Changes.Count) };
+        }
+    }
+
+    // STAGE 3: Restore Windows Fullscreen Optimizations (fixes legacy script overrides breaking Independent Flip / VRR)
+    public class FullscreenOptimizationsRule : IOptimizationRule
+    {
+        const string StoreKey = @"System\GameConfigStore";
+        public RuleMetadata Meta { get; private set; }
+        public FullscreenOptimizationsRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "gfx.fullscreen_optimizations",
+                StageNumber = 3,
+                Domain = "Graphics & Displays",
+                OutcomeGroup = "Smoother gaming",
+                Title = "Restore Windows Fullscreen Optimizations",
+                VerifiedConditionTitle = "Fullscreen Optimizations follow Windows defaults",
+                Summary = "Clears global GameConfigStore overrides left by legacy tweak scripts so DX11/DX12 games can use Windows Independent Flip, faster Alt-Tab, and VRR cleanly.",
+                WhyItMatters = "Globally disabling Fullscreen Optimizations forces legacy exclusive/composition paths that increase Alt-Tab stalls and break windowed-borderless flip upgrades.",
+                TechnicalDetail = "Removes global FSO disable flags under HKCU\\System\\GameConfigStore (GameDVR_FSEBehaviorMode, GameDVR_HonorUserFSEBehaviorMode, GameDVR_DXGIHonorFSEWindowsCompatible).",
+                ExpectedBenefit = "Smoother DXGI presentation, faster Alt-Tab transitions, and working AutoHDR/VRR without per-game quality loss.",
+                Tradeoff = "Reversible; per-exe Compatibility flags set directly by the user are left untouched.",
+                Class = InterventionClass.Automatic,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 20,
+                RequiresAdmin = false,
+                RequiresRestart = false
+            };
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            reason = "Applicable on Windows 10/11.";
+            return true;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            bool disabled = model.Capabilities.Os.FseGloballyDisabled == true;
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = true, ApplicabilityReason = "Audited HKCU GameConfigStore global FSO overrides.",
+                AlreadyOptimal = !disabled,
+                CheckOutcome = disabled ? CheckOutcome.FixAvailable : CheckOutcome.Passed,
+                MetricBadge = disabled ? "FSO globally disabled" : "Windows default",
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = disabled ? "Global GameConfigStore override disables Fullscreen Optimizations" : "Fullscreen Optimizations active (Windows default)",
+                PlannedActionSummary = disabled ? "Restore Windows Fullscreen Optimizations defaults (reversible HKCU change)" : "No change needed"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            if (model.Capabilities.Os.FseGloballyDisabled != true) { res.Success = true; res.Skipped = true; res.Message = "Fullscreen Optimizations already at Windows default."; return res; }
+            res.Changes.Add(mutator.DeleteRegistry(RegistryHive.CurrentUser, StoreKey, "GameDVR_FSEBehaviorMode", dryRun));
+            res.Changes.Add(mutator.DeleteRegistry(RegistryHive.CurrentUser, StoreKey, "GameDVR_HonorUserFSEBehaviorMode", dryRun));
+            res.Changes.Add(mutator.DeleteRegistry(RegistryHive.CurrentUser, StoreKey, "GameDVR_DXGIHonorFSEWindowsCompatible", dryRun));
+            res.Success = true;
+            res.Message = dryRun ? "[Dry-Run] Would clear global FSO disable overrides." : "Restored Windows Fullscreen Optimizations defaults (reversible).";
+            res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            return (after != null && after.Os.FseGloballyDisabled != true) ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
+        }
+    }
+
+    // STAGE 3: Restore DWM Multi-Plane Overlay (MPO) when explicitly disabled by OverlayTestMode=5
+    public class MpoRestorationRule : IOptimizationRule
+    {
+        const string DwmKey = @"SOFTWARE\Microsoft\Windows\Dwm";
+        public RuleMetadata Meta { get; private set; }
+        public MpoRestorationRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "gfx.mpo_default",
+                StageNumber = 3,
+                Domain = "Graphics & Displays",
+                OutcomeGroup = "Smoother gaming",
+                Title = "Restore DWM Multi-Plane Overlay (MPO)",
+                VerifiedConditionTitle = "DWM Multi-Plane Overlay follows Windows defaults",
+                Summary = "Multi-Plane Overlay allows Windows to scan out windowed/borderless apps and overlays with lower composition overhead and lower desktop power draw.",
+                WhyItMatters = "OverlayTestMode=5 is sometimes left behind from old driver workarounds, disabling hardware MPO planes and forcing heavier DWM GPU composition.",
+                TechnicalDetail = "Removes HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\\OverlayTestMode (Admin & restart required; journal preserves original DWord for Undo).",
+                ExpectedBenefit = "Restores hardware overlay scan-out for lower windowed latency and desktop power.",
+                Tradeoff = "Re-enable OverlayTestMode via Undo if you previously added it to work around a specific display flicker issue.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.Moderate,
+                ExecutionTier = 45,
+                RequiresAdmin = true,
+                RequiresRestart = true
+            };
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            bool hasOverride = model.Capabilities.Os.MpoDisabled == true;
+            reason = hasOverride ? "OverlayTestMode=5 override detected in HKLM\\...\\Dwm." : "No global MPO disable override detected.";
+            return hasOverride;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason,
+                AlreadyOptimal = !app,
+                CheckOutcome = app ? CheckOutcome.FixAvailable : CheckOutcome.Passed,
+                MetricBadge = app ? "MPO disabled (OverlayTestMode=5)" : "Windows default",
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = app ? "DWM Multi-Plane Overlay disabled by registry override" : "DWM Multi-Plane Overlay enabled (Windows default)",
+                PlannedActionSummary = app ? "Remove OverlayTestMode=5 to restore Windows MPO (optional, restart required)" : "No change needed"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            if (!mutator.IsElevated && !dryRun) { res.Success = false; res.Message = "Requires Administrator privileges."; return res; }
+            if (model.Capabilities.Os.MpoDisabled != true) { res.Success = true; res.Skipped = true; res.Message = "MPO already enabled."; return res; }
+            res.Changes.Add(mutator.DeleteRegistry(RegistryHive.LocalMachine, DwmKey, "OverlayTestMode", dryRun));
+            res.Success = true;
+            res.Message = dryRun ? "[Dry-Run] Would remove OverlayTestMode=5 to restore DWM MPO." : "Removed OverlayTestMode override (restart required to restore DWM MPO).";
+            res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.RestartRequired;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            return (after != null && after.Os.MpoDisabled != true) ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.RestartRequired;
+        }
+    }
+
+    // STAGE 4: Ensure NTFS SSD TRIM is enabled when SSD storage is present
+    public class StorageTrimRule : IOptimizationRule
+    {
+        const string FsKey = @"SYSTEM\CurrentControlSet\Control\FileSystem";
+        public RuleMetadata Meta { get; private set; }
+        public StorageTrimRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "storage.trim_enabler",
+                StageNumber = 4,
+                Domain = "Memory & Storage",
+                OutcomeGroup = "Improved stability",
+                Title = "Ensure SSD TRIM is enabled",
+                VerifiedConditionTitle = "SSD TRIM is enabled",
+                Summary = "Ensures Windows sends TRIM/Deallocate notifications to solid-state drives so garbage collection and write speeds stay consistent.",
+                WhyItMatters = "If NtfsDisableDeleteNotify is non-zero on an SSD system, deleted blocks aren't trimmed, increasing write amplification and asset-loading latency over time.",
+                TechnicalDetail = "Checks HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\NtfsDisableDeleteNotify and sets 0 (enabled) if disabled on an SSD system.",
+                ExpectedBenefit = "Preserves sustained SSD write speeds and shader/asset streaming consistency.",
+                Tradeoff = "None on SSDs; reversible via Recovery Journal.",
+                Class = InterventionClass.Automatic,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 20,
+                RequiresAdmin = true,
+                RequiresRestart = false
+            };
+        }
+
+        static bool HasSsd(SystemCapabilities cap)
+        {
+            return cap != null && cap.Drives != null && cap.Drives.Any(d =>
+                (d.MediaType ?? "").IndexOf("SSD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                (d.MediaType ?? "").IndexOf("NVMe", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                (d.MediaType ?? "").IndexOf("Solid", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            if (!HasSsd(model.Capabilities) || !model.Capabilities.Os.TrimDisabled.HasValue)
+            {
+                reason = "SSD TRIM policy state not flagged on this drive configuration.";
+                return false;
+            }
+            reason = "SSD volume and NTFS TRIM policy state detected.";
+            return true;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            bool disabled = app && model.Capabilities.Os.TrimDisabled == true;
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason,
+                AlreadyOptimal = !disabled,
+                CheckOutcome = !app ? CheckOutcome.Passed : (disabled ? CheckOutcome.FixAvailable : CheckOutcome.Passed),
+                MetricBadge = !app ? "Windows default" : (disabled ? "TRIM disabled" : "TRIM active"),
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = disabled ? "NtfsDisableDeleteNotify != 0 (TRIM disabled)" : "Windows SSD TRIM active",
+                PlannedActionSummary = disabled ? "Enable SSD TRIM (NtfsDisableDeleteNotify=0)" : "No change needed"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            if (!mutator.IsElevated && !dryRun) { res.Success = false; res.Message = "Requires Administrator privileges."; return res; }
+            if (model.Capabilities.Os.TrimDisabled != true) { res.Success = true; res.Skipped = true; res.Message = "SSD TRIM already enabled."; return res; }
+            res.Changes.Add(mutator.WriteRegistry(RegistryHive.LocalMachine, FsKey, "NtfsDisableDeleteNotify", 0, RegistryValueKind.DWord, dryRun));
+            res.Success = true;
+            res.Message = dryRun ? "[Dry-Run] Would enable NTFS SSD TRIM (NtfsDisableDeleteNotify=0)." : "Enabled NTFS SSD TRIM (NtfsDisableDeleteNotify=0).";
+            res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            return res;
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            return (after != null && after.Os.TrimDisabled == false) ? VerificationOutcome.ConfigVerifiedPerformanceUnmeasured : VerificationOutcome.ConfigurationFailed;
+        }
+    }
+
+    // STAGE 7: Windows 11 22H2+ Global Optimizations for Windowed Games + VRR preference (non-destructive merge)
+    public class WindowedGameOptimizationsRule : IOptimizationRule
+    {
+        const string PrefsKey = @"Software\Microsoft\DirectX\UserGpuPreferences";
+        const string GlobalVal = "DirectXUserGlobalSettings";
+        public RuleMetadata Meta { get; private set; }
+        public WindowedGameOptimizationsRule()
+        {
+            Meta = new RuleMetadata
+            {
+                Id = "gfx.windowed_game_optimizations",
+                StageNumber = 7,
+                Domain = "Applications & Workloads",
+                OutcomeGroup = "Smoother gaming",
+                Title = "Enable Windows 11 Optimizations for Windowed Games",
+                VerifiedConditionTitle = "Win11 Optimizations for Windowed Games active",
+                Summary = "Enables global DX10/DX11 Flip-Model upgrades (and VRR optimization on >=100 Hz displays) while preserving existing DirectX flags like AutoHDR.",
+                WhyItMatters = "Reduces borderless/windowed presentation latency across games on Windows 11 22H2+ without needing per-game manual shortcuts.",
+                TechnicalDetail = "Non-destructively merges SwapEffectUpgradeEnable=1 (and VRROptimizeEnable=1 on high-refresh displays) into HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences\\DirectXUserGlobalSettings.",
+                ExpectedBenefit = "Lower windowed/borderless presentation latency and smoother variable refresh rate pacing.",
+                Tradeoff = "Reversible HKCU preference; existing custom flags are kept intact.",
+                Class = InterventionClass.Optional,
+                Risk = RiskLevel.Low,
+                Evidence = EvidenceQuality.High,
+                ExecutionTier = 30,
+                RequiresAdmin = false,
+                RequiresRestart = false
+            };
+        }
+
+        public bool IsApplicable(SystemIntelligenceModel model, out string reason)
+        {
+            var cap = model.Capabilities;
+            if (cap.Os.BuildNumber > 0 && cap.Os.BuildNumber < 22621)
+            {
+                reason = "Global DirectXUserGlobalSettings requires Windows 11 22H2+ (build 22621+).";
+                return false;
+            }
+            if (!cap.Os.Win11WindowedGamesEnabled.HasValue)
+            {
+                reason = "Global windowed-game settings key not flagged.";
+                return false;
+            }
+            reason = "Windows 11 22H2+ global windowed-game presentation preference detected.";
+            return true;
+        }
+
+        public RuleEvaluation Evaluate(SystemIntelligenceModel model, bool excludedByUser)
+        {
+            string reason;
+            bool app = IsApplicable(model, out reason);
+            bool disabled = app && model.Capabilities.Os.Win11WindowedGamesEnabled == false;
+            return new RuleEvaluation
+            {
+                Meta = Meta, IsApplicable = app, ApplicabilityReason = reason,
+                AlreadyOptimal = !disabled,
+                CheckOutcome = !app ? CheckOutcome.Passed : (disabled ? CheckOutcome.FixAvailable : CheckOutcome.Passed),
+                MetricBadge = disabled ? "Windowed Opt Off" : (app ? "Enabled" : "Not required"),
+                ExcludedByUser = excludedByUser,
+                CurrentStateSummary = disabled ? "Win11 global Optimizations for Windowed Games disabled" : "Windowed game flip optimization active",
+                PlannedActionSummary = disabled ? "Merge SwapEffectUpgradeEnable=1 into DirectXUserGlobalSettings (optional HKCU)" : "No change needed"
+            };
+        }
+
+        public RuleExecutionResult Apply(SystemIntelligenceModel model, ISystemMutator mutator, bool dryRun)
+        {
+            var res = new RuleExecutionResult { RuleId = Meta.Id, DryRun = dryRun };
+            if (model.Capabilities.Os.Win11WindowedGamesEnabled != false) { res.Success = true; res.Skipped = true; res.Message = "Already active or not applicable."; return res; }
+            string cur = "";
+            model.Capabilities.DirectXFlipPreferences.TryGetValue(GlobalVal, out cur);
+            var list = DirectXFlipModelRule.ParsePrefs(cur);
+            UpsertPref(list, "SwapEffectUpgradeEnable", "1");
+            bool highHz = model.Capabilities.Displays != null && model.Capabilities.Displays.Any(d => d.RefreshHz >= 100);
+            if (highHz && !list.Any(kv => kv.Key.Equals("VRROptimizeEnable", StringComparison.OrdinalIgnoreCase)))
+                UpsertPref(list, "VRROptimizeEnable", "1");
+            string merged = string.Join(";", list.Select(kv => kv.Key + "=" + kv.Value)) + ";";
+            res.Changes.Add(mutator.WriteRegistry(RegistryHive.CurrentUser, PrefsKey, GlobalVal, merged, RegistryValueKind.String, dryRun));
+            res.Success = true;
+            res.Message = dryRun ? "[Dry-Run] Would enable Win11 global Optimizations for Windowed Games." : "Enabled Win11 global Optimizations for Windowed Games (existing flags preserved).";
+            res.Verification = dryRun ? VerificationOutcome.NotRun : VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            return res;
+        }
+
+        static void UpsertPref(List<KeyValuePair<string, string>> list, string k, string v)
+        {
+            int idx = list.FindIndex(kv => kv.Key.Equals(k, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0) list[idx] = new KeyValuePair<string, string>(k, v);
+            else list.Add(new KeyValuePair<string, string>(k, v));
+        }
+
+        public VerificationOutcome Verify(SystemCapabilities before, SystemCapabilities after)
+        {
+            if (after == null) return VerificationOutcome.InsufficientEvidence;
+            string raw;
+            if (after.Os.Win11WindowedGamesEnabled == true) return VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            if (after.DirectXFlipPreferences.TryGetValue(GlobalVal, out raw) && DirectXFlipModelRule.HasSwapEffectUpgrade(raw))
+                return VerificationOutcome.ConfigVerifiedPerformanceUnmeasured;
+            return VerificationOutcome.ConfigurationFailed;
         }
     }
 }

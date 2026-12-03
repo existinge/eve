@@ -19,7 +19,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[3/4] Building Eve.Tests.exe..." -ForegroundColor Cyan
 & $csc /nologo /target:exe /optimize+ /out:"$root\Eve.Tests.exe" `
-    /r:"$root\Eve.Core.dll" /r:System.dll /r:System.Core.dll `
+    /r:"$root\Eve.Core.dll" /r:System.dll /r:System.Core.dll /r:System.Web.Extensions.dll `
     "$root\Tests\TestRunner.cs" "$root\Tests\ChallengeLab.cs" "$root\Tests\VeritasTests.cs"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

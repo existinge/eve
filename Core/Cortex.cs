@@ -119,6 +119,10 @@ namespace Eve.Core
                 model.AddFact("net.adapters", "Network", cap.Networks.Count.ToString(), "Stage 6");
             else
                 model.Unknowns.Add("Active network adapter speed unavailable");
+
+            if (cap.Os.MpoDisabled == true) model.AddFact("gfx.mpo_disabled", "Graphics", "true", "Stage 3");
+            if (cap.Os.FseGloballyDisabled == true) model.AddFact("gfx.fse_disabled", "Graphics", "true", "Stage 3");
+            if (cap.Os.TrimDisabled == true) model.AddFact("storage.trim_disabled", "Storage", "true", "Stage 4");
         }
 
         public static void GenerateHypotheses(SystemIntelligenceModel model)
@@ -237,6 +241,13 @@ namespace Eve.Core
                 graphicsStage.RevisitCount++;
                 graphicsStage.Activities.Add("Investigation completed: " + model.GetFact("inv.gpu_activity.conclusion"));
                 model.ReconciliationLog.Add("Reconciled active investigation findings into Graphics & Displays.");
+            }
+
+            // 5. Disabled DWM MPO + elevated desktop GPU power -> cross-component explanation
+            if (model.HasFact("gfx.mpo_disabled") && model.HasFact("gpu.elevated_desktop_power") && graphicsStage != null)
+            {
+                graphicsStage.CrossComponentInputs.Add("Stage 3 (Graphics & Displays): OverlayTestMode=5 disables Multi-Plane Overlays (MPO), forcing full DWM composition overhead.");
+                model.ReconciliationLog.Add("Cross-component link: disabled DWM MPO (OverlayTestMode=5) may contribute to elevated desktop GPU composition load.");
             }
         }
     }

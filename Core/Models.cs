@@ -245,6 +245,9 @@ namespace Eve.Core
         public bool? SysMainDisabled = null;
         public bool? DiagTrackDisabled = null;
         public bool? MemoryCompressionEnabled = null;
+        public bool? FseGloballyDisabled = null;
+        public bool? TrimDisabled = null;
+        public bool? Win11WindowedGamesEnabled = null;
         public bool IsElevated = false;
     }
 
@@ -620,6 +623,7 @@ namespace Eve.Core
         public List<TuningSessionRecord> Sessions = new List<TuningSessionRecord>();
         public List<WorkloadCaptureSession> WorkloadBaselines = new List<WorkloadCaptureSession>();
         public string PendingRestartSessionId = "";
+        public string UnresolvedRecoverySummary = "";
         public string LastWorkloadVerdict = "";
         public string LastWorkloadSummary = "";
     }

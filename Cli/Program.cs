@@ -39,13 +39,20 @@ namespace Eve.Cli
                     };
                     try
                     {
-                        outRes.Session = engine.ExecuteManifest(mf);
-                        outRes.Verification = outRes.Session != null ? outRes.Session.Verification : null;
-                        outRes.PostVerification = outRes.Verification != null ? outRes.Verification.Overall : VerificationOutcome.NotRun;
-                        outRes.RollbackState = outRes.Session != null ? outRes.Session.RollbackState : "";
-                        outRes.Completed = outRes.Session != null && (outRes.Session.Outcome == "Completed" || outRes.Session.Outcome == "DryRun");
-                        if (!outRes.Completed && outRes.Session != null)
-                            outRes.ErrorMessage = outRes.Session.FailureReason;
+                        if (mf.Purpose == "Rollback")
+                        {
+                            outRes = engine.ExecuteRollbackManifest(mf);
+                        }
+                        else
+                        {
+                            outRes.Session = engine.ExecuteManifest(mf);
+                            outRes.Verification = outRes.Session != null ? outRes.Session.Verification : null;
+                            outRes.PostVerification = outRes.Verification != null ? outRes.Verification.Overall : VerificationOutcome.NotRun;
+                            outRes.RollbackState = outRes.Session != null ? outRes.Session.RollbackState : "";
+                            outRes.Completed = outRes.Session != null && (outRes.Session.Outcome == "Completed" || outRes.Session.Outcome == "DryRun");
+                            if (!outRes.Completed && outRes.Session != null)
+                                outRes.ErrorMessage = outRes.Session.FailureReason;
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -154,8 +161,9 @@ namespace Eve.Cli
                 case "rollback":
                 {
                     string sid = args.Length > 1 && !args[1].StartsWith("-") ? args[1] : null;
-                    bool ok = engine.RollbackSession(sid);
-                    var rb = engine.LastRollbackReport;
+                    var execRb = FixCompiler.ExecuteRollback(engine, sid, Console.WriteLine);
+                    if (jsonOut) { Console.WriteLine(js.Serialize(execRb)); return execRb.Completed ? 0 : 1; }
+                    var rb = execRb.Rollback ?? engine.LastRollbackReport;
                     if (rb != null)
                     {
                         Console.WriteLine("Rollback [" + rb.State + "]: " + rb.Restored + " restored, " + rb.Conflicts + " conflict(s), " + rb.Failed + " failed.");
@@ -163,9 +171,9 @@ namespace Eve.Cli
                     }
                     else
                     {
-                        Console.WriteLine(ok ? "Rollback completed successfully." : "No active session to roll back.");
+                        Console.WriteLine(execRb.Completed ? "Rollback completed successfully." : (string.IsNullOrEmpty(execRb.ErrorMessage) ? "No active session to roll back." : execRb.ErrorMessage));
                     }
-                    return ok ? 0 : 1;
+                    return execRb.Completed ? 0 : 1;
                 }
                 case "diagnose":
                 {
