@@ -5,8 +5,8 @@
 <h1 align="center">EVE — Efficiency Verification Engine</h1>
 
 <p align="center">
-  <strong>True Tuner · True Debloater · True Efficiency Engine</strong><br/>
-  A lightweight, deterministic, hardware-adaptive Windows tuning and verification companion.
+  <strong>A little Windows companion for figuring out what might be holding your games back.</strong><br/>
+  Game performance diagnostics, reversible tweaks, and a work-in-progress verification loop.
 </p>
 
 <p align="center">
@@ -20,27 +20,37 @@
 
 ---
 
-> **Core Principle:** Never assume a system is optimized. Never assume a modification is an improvement. Verify both.
+## Devlog: why I'm building EVE
 
-**EVE** extracts useful performance where it matters, removes unnecessary background overhead where it exists, and preserves system stability, security, and user functionality — without optimization profiles, cloud accounts, bundled LLMs, or placebo registry scripts.
+I wanted a way to investigate inconsistent game performance without relying on a one-size-fits-all optimization script. When a game feels less smooth than expected, I'd rather understand what's happening on the machine than blindly change a dozen Windows settings.
 
----
+EVE is my experimental Windows performance helper. It scans the PC, surfaces potential bottlenecks, suggests targeted changes, and lets me undo them. The idea is to turn the familiar process of troubleshooting FPS and frame-time issues into a repeatable loop:
 
-## Key Capabilities
+**Observe → investigate → change only what's justified → measure again.**
 
-| Pillar | What EVE Does |
+It's still an alpha, and I haven't established a general FPS improvement. A useful result can be finding that something should be left alone.
+
+## What I've built so far
+
+| Feature | What it does |
 | :--- | :--- |
-| **Holistic 8-Stage Triaging** | Evaluates CPU, Graphics & Displays, Memory & Storage, Windows & Background, Network & Peripherals, and Applications through a shared `SystemIntelligenceModel` with cross-component reconciliation. |
-| **Bounded Active Investigations** | Converts observations into executable diagnostics (e.g., multi-sample GPU P-state, VRAM clock, Windows GPU Engine per-PID attribution, OBS encoder audit, and local-gateway vs. external latency/DPC probes). |
-| **Unified Fix Compiler** | Compiles only user-selected, validated fixes into a dependency-ordered, SHA-256 integrity-checked manifest with single-elevation execution (`0` UAC prompts for HKCU-only fixes) and 1-click **Undo**. |
-| **True Debloater** | Supports per-app compound sub-selection (e.g., choose individual startup launchers), persistent **Ignore / Restore** preferences with material-change reevaluation, and preserves OEM hardware utilities, audio, drivers, and security. |
-| **Vendor-Independent Telemetry** | Capability-driven `SensorHub` combining Windows GPU Engine & DPC counters (AMD/Intel/NVIDIA, zero kernel drivers), NVIDIA NVML (`nvidia-smi`), and native AMD ADL P/Invoke with honest `Unknown`/`Unsupported` reporting. |
-| **Empirical Workload Verification** | On-demand PresentMon v1/v2 CSV capture & comparison (`Avg FPS`, `1% / 0.1% Low FPS`, `P99`, `GPU Busy %`, shader-compilation stall detection, and cross-resolution incomparability guards). |
-| **EVE LAB & Challenge Lab** | 44 automated read-only simulation, combinatorial matrix, held-out fixture, adversarial security, and memory-leak tests — strictly isolated from the live OS. |
+| **System survey** | Looks at CPU, graphics, displays, memory, storage, background activity, network and applications together. |
+| **Targeted investigations** | Checks GPU activity, clocks, per-process utilization, recording overhead and other possible sources of inconsistent performance. |
+| **Reversible tweaks** | Prepares user-selected changes in a checked manifest and provides an undo path. |
+| **Startup cleanup** | Lets the user select individual startup entries rather than applying a blanket debloat profile. |
+| **Hardware-aware telemetry** | Uses available Windows counters and supported vendor-specific probes; reports unknown or unsupported readings honestly. |
+| **Gameplay comparison** | Reads PresentMon capture data to compare average FPS, frame-time percentiles, GPU activity and stutter indicators when workloads are comparable. |
+| **Testing** | Includes simulated and held-out scenarios, rollback checks and workload-analysis tests that do not modify the live OS. |
+
+## Where the project stands
+
+I've run EVE on my own Windows gaming desktop (Ryzen 7 9800X3D and RTX 2080 Ti), including live diagnostics and reversible settings changes. The broader hardware coverage is mostly simulation and snapshot replay so far. That is useful for validating behavior, not proof that EVE boosts performance across PCs.
+
+The next step is collecting comparable gameplay captures before and after narrowly justified changes, and expanding physical testing to other hardware. See [PROVING.md](PROVING.md) for the detailed validation record and what remains unmeasured.
 
 ---
 
-## Visual Identity & Adaptive Tray States
+## A look at the UI
 
 EVE uses the **Precision Light** brand system with genuine Windows 11 Desktop Acrylic translucency and 14 embedded dark/light taskbar-contrast tray icons:
 
@@ -126,7 +136,7 @@ eve/
 
 ---
 
-## Alpha Status & Known Limitations
+## Alpha status and known limitations
 
 EVE is currently in **controlled external alpha (`v3.2.0-alpha`)**.
 
